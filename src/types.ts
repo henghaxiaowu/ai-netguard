@@ -58,6 +58,8 @@ export interface NodeProfile {
 
 export type BrowserFingerprintMode = "clean_align" | "isolated_fingerprint";
 
+export type BrowserGeolocationMode = "auto_follow_node" | "block" | "manual";
+
 export interface BrowserFingerprintConfig {
   timezone?: string | null;
   locale?: string | null;
@@ -70,6 +72,9 @@ export interface BrowserFingerprintConfig {
   webglRenderer: string;
   userAgent?: string | null;
   noiseSeed: string;
+  geolocationMode?: BrowserGeolocationMode;
+  latitude?: number | null;
+  longitude?: number | null;
 }
 
 export interface BrowserProfile {

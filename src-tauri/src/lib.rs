@@ -27,8 +27,8 @@ use models::{
     default_browser_homepage, default_browser_profiles, effective_outbound_mode,
     extract_loopback_port, load_config, save_config_to_disk, ActiveAccountSession, AppConfig,
     AppEnvSnapshot, AppProxyMode, BrowserFingerprintConfig, BrowserFingerprintMode,
-    BrowserProfile, DiagnosticCheck, ExitIpInfo, GatewayStatus, KillSwitchMode, LogBuffer,
-    NodeProfile, OutboundMode,
+    BrowserGeolocationMode, BrowserProfile, DiagnosticCheck, ExitIpInfo, GatewayStatus,
+    KillSwitchMode, LogBuffer, NodeProfile, OutboundMode,
 };
 use network::{
     detect_physical_nic, detect_running_vpn_conflicts, probe_exit_ip, probe_exit_ip_fast,
@@ -53,6 +53,7 @@ struct InnerState {
     launcher: ProcessLauncher,
     last_exit_ip: Option<ExitIpInfo>,
     verified_geo_cache: HashMap<String, ExitIpInfo>,
+    proxy_geo_cache: HashMap<String, (ExitIpInfo, Instant)>,
     active_secondary_ports: BTreeMap<String, u16>,
     active_account_session: Option<ActiveAccountSession>,
     running_adspower_ids: HashSet<String>,
@@ -113,6 +114,7 @@ impl AppState {
                 launcher: ProcessLauncher::new(),
                 last_exit_ip: None,
                 verified_geo_cache: HashMap::new(),
+                proxy_geo_cache: HashMap::new(),
                 active_secondary_ports: BTreeMap::new(),
                 active_account_session: None,
                 running_adspower_ids: HashSet::new(),
@@ -435,6 +437,7 @@ async fn start_gateway(state: State<'_, Arc<AppState>>) -> Result<GatewayStatus,
         inner.starting_gateway = true;
         inner.last_exit_ip = None;
         inner.verified_geo_cache.clear();
+        inner.proxy_geo_cache.clear();
         inner.active_secondary_ports.clear();
     }
     let _reset_guard = StartingResetGuard(state.inner().clone());
@@ -622,11 +625,13 @@ async fn start_gateway(state: State<'_, Arc<AppState>>) -> Result<GatewayStatus,
             && inner.launcher.resolve_browser_path(&cfg_copy).is_some()
             && !inner.launcher.is_browser_running()
         {
-            if let Err(e) =
-                inner
-                    .launcher
-                    .launch_browser_url(&cfg_copy, "https://claude.ai", state.logs.clone())
-            {
+            let exit_opt = inner.last_exit_ip.clone();
+            if let Err(e) = inner.launcher.launch_browser_url(
+                &cfg_copy,
+                "https://claude.ai",
+                exit_opt.as_ref(),
+                state.logs.clone(),
+            ) {
                 state.logs.push(format!("自动弹出安全浏览器失败: {e}"));
             }
         }
@@ -664,6 +669,7 @@ fn stop_gateway(state: State<'_, Arc<AppState>>) -> GatewayStatus {
         inner.singbox.stop();
         inner.last_exit_ip = None;
         inner.verified_geo_cache.clear();
+        inner.proxy_geo_cache.clear();
         inner.active_secondary_ports.clear();
         inner.manual_kill_switch = false;
         inner.active_nic_name = None;
@@ -732,13 +738,13 @@ async fn install_browser(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
 }
 
 #[tauri::command]
-fn launch_browser(state: State<'_, Arc<AppState>>) -> Result<String, String> {
-    launch_browser_url(state, "https://claude.ai".into())
+async fn launch_browser(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    launch_browser_url(state, "https://claude.ai".into()).await
 }
 
 #[tauri::command]
-fn launch_browser_url(state: State<'_, Arc<AppState>>, url: String) -> Result<String, String> {
-    launch_browser_profile(state, "default".into(), Some(url))
+async fn launch_browser_url(state: State<'_, Arc<AppState>>, url: String) -> Result<String, String> {
+    launch_browser_profile(state, "default".into(), Some(url)).await
 }
 
 fn loopback_port_from_parsed_url(parsed: &url::Url, blocked_ports: &[u16]) -> Option<u16> {
@@ -794,138 +800,224 @@ fn record_oauth_callback_port_for_url(inner: &mut InnerState, raw_url: &str) -> 
     inner.oauth_callback_ports.insert(port)
 }
 
-fn launch_profile_url_internal(
+async fn launch_profile_url_internal(
     state: &Arc<AppState>,
     profile_id: &str,
     url: Option<&str>,
 ) -> Result<String, String> {
-    let mut inner = state.inner.lock().unwrap();
-    let profile: BrowserProfile = if let Some(found) = inner
-        .config
-        .browser_profiles
-        .iter()
-        .find(|p| p.id == profile_id)
-        .cloned()
-    {
-        found
-    } else if profile_id == "default" {
-        default_browser_profiles().into_iter().next().unwrap()
-    } else {
-        return Err(format!("未找到浏览器环境配置: {profile_id}"));
-    };
+    let (
+        profile,
+        proxy_server_url,
+        node_label,
+        mut effective_tz,
+        effective_locale,
+        tz_is_empty_in_profile,
+        already_running,
+        primary_probe_port,
+        cache_key,
+        cached_exit,
+    ) = {
+        let mut inner = state.inner.lock().unwrap();
+        let profile: BrowserProfile = if let Some(found) = inner
+            .config
+            .browser_profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+        {
+            found
+        } else if profile_id == "default" {
+            default_browser_profiles().into_iter().next().unwrap()
+        } else {
+            return Err(format!("未找到浏览器环境配置: {profile_id}"));
+        };
 
-    let (proxy_server_url, node_label, effective_tz, effective_locale) = if let Some(custom_url) =
-        profile
+        let already_running = inner.launcher.is_profile_running(&profile.id);
+        let tz_is_empty_in_profile = profile
+            .fingerprint
+            .timezone
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty();
+
+        if let Some(custom_url) = profile
             .custom_proxy_url
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    {
-        let hp = app_env::extract_proxy_host_port(custom_url)
-            .ok_or_else(|| format!("浏览器环境绑定的代理地址格式无效: {custom_url}"))?;
-        if !app_env::is_tcp_host_port_alive(&hp) {
-            return Err(format!(
-                "环境绑定的本地代理端口 {hp} 未在监听（请确认 Clash Verge 等代理软件已启动）"
-            ));
-        }
-        let tz = profile
-            .fingerprint
-            .timezone
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Asia/Tokyo")
-            .to_string();
-        let locale = profile
-            .fingerprint
-            .locale
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("ja-JP")
-            .to_string();
-        (
-            custom_url.to_string(),
-            format!("独立代理 ({hp})"),
-            tz,
-            locale,
-        )
-    } else {
-        if !inner.singbox.is_running() {
-            return Err("请先启动安全网关".into());
-        }
-        if inner.starting_gateway {
-            return Err("安全网关正在启动，请稍候再打开浏览器".into());
-        }
-
-        let target_node_id = profile
-            .node_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(inner.config.active_node_id.as_str())
-            .to_string();
-
-        let is_primary = target_node_id == inner.config.active_node_id;
-        let socks_port = if is_primary {
-            if inner.singbox.is_blocked() {
-                return Err("安全主网关处于熔断阻断状态，请等待核验完成或解除熔断后再打开主出口浏览器".into());
+            .map(str::to_string)
+        {
+            let hp = app_env::extract_proxy_host_port(&custom_url)
+                .ok_or_else(|| format!("浏览器环境绑定的代理地址格式无效: {custom_url}"))?;
+            if !app_env::is_tcp_host_port_alive(&hp) {
+                return Err(format!(
+                    "环境绑定的本地代理端口 {hp} 未在监听（请确认 Clash Verge 等代理软件已启动）"
+                ));
             }
-            inner.config.browser_port
-        } else if let Some(&sec_port) = inner.active_secondary_ports.get(&target_node_id) {
-            sec_port
+            let tz = profile
+                .fingerprint
+                .timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Asia/Tokyo")
+                .to_string();
+            let locale = profile
+                .fingerprint
+                .locale
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("ja-JP")
+                .to_string();
+            let cached = inner
+                .proxy_geo_cache
+                .get(&hp)
+                .and_then(|(info, at)| (at.elapsed() < Duration::from_secs(300)).then(|| info.clone()));
+            (
+                profile,
+                custom_url.to_string(),
+                format!("独立代理 ({hp})"),
+                tz,
+                locale,
+                tz_is_empty_in_profile,
+                already_running,
+                None,
+                hp,
+                cached,
+            )
         } else {
-            return Err("该浏览器环境绑定的备用节点端口尚未激活（可能为启动网关后新添加或服务器地址为空），请先保存配置并重启安全网关".into());
-        };
+            if !inner.singbox.is_running() {
+                return Err("请先启动安全网关".into());
+            }
+            if inner.starting_gateway {
+                return Err("安全网关正在启动，请稍候再打开浏览器".into());
+            }
 
-        let bound_node = inner
-            .config
-            .nodes
-            .iter()
-            .find(|n| n.id == target_node_id)
-            .cloned();
-        let label = bound_node
-            .as_ref()
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| target_node_id.clone());
-        let tz = profile
-            .fingerprint
-            .timezone
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bound_node
-                    .as_ref()
-                    .and_then(|n| n.timezone.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("Asia/Seoul")
-            .to_string();
-        let locale = profile
-            .fingerprint
-            .locale
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                bound_node
-                    .as_ref()
-                    .and_then(|n| n.locale.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("ko-KR")
-            .to_string();
-        (
-            format!("socks5://127.0.0.1:{socks_port}"),
-            label,
-            tz,
-            locale,
-        )
+            let target_node_id = profile
+                .node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(inner.config.active_node_id.as_str())
+                .to_string();
+
+            let is_primary = target_node_id == inner.config.active_node_id;
+            let socks_port = if is_primary {
+                if inner.singbox.is_blocked() {
+                    return Err("安全主网关处于熔断阻断状态，请等待核验完成或解除熔断后再打开主出口浏览器".into());
+                }
+                inner.config.browser_port
+            } else if let Some(&sec_port) = inner.active_secondary_ports.get(&target_node_id) {
+                sec_port
+            } else {
+                return Err("该浏览器环境绑定的备用节点端口尚未激活（可能为启动网关后新添加或服务器地址为空），请先保存配置并重启安全网关".into());
+            };
+
+            let bound_node = inner
+                .config
+                .nodes
+                .iter()
+                .find(|n| n.id == target_node_id)
+                .cloned();
+            let label = bound_node
+                .as_ref()
+                .map(|n| n.name.clone())
+                .unwrap_or_else(|| target_node_id.clone());
+            let tz = profile
+                .fingerprint
+                .timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    bound_node
+                        .as_ref()
+                        .and_then(|n| n.timezone.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("Asia/Seoul")
+                .to_string();
+            let locale = profile
+                .fingerprint
+                .locale
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    bound_node
+                        .as_ref()
+                        .and_then(|n| n.locale.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("ko-KR")
+                .to_string();
+            let hp = format!("127.0.0.1:{socks_port}");
+            let cached = if is_primary {
+                inner.last_exit_ip.clone()
+            } else {
+                inner
+                    .proxy_geo_cache
+                    .get(&hp)
+                    .and_then(|(info, at)| (at.elapsed() < Duration::from_secs(300)).then(|| info.clone()))
+            };
+            let primary_probe = is_primary.then(|| SingBoxManager::probe_port(&inner.config));
+            (
+                profile,
+                format!("socks5://127.0.0.1:{socks_port}"),
+                label,
+                tz,
+                locale,
+                tz_is_empty_in_profile,
+                already_running,
+                primary_probe,
+                hp,
+                cached,
+            )
+        }
     };
 
+    let mut exit_info = cached_exit;
+    if !already_running
+        && profile.fingerprint.geolocation_mode == BrowserGeolocationMode::AutoFollowNode
+        && exit_info.is_none()
+    {
+        let probed = if let Some(probe_port) = primary_probe_port {
+            tokio::time::timeout(Duration::from_secs(4), probe_exit_ip(probe_port))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else if let Ok((_, probe_url)) = normalize_loopback_proxy_url_for_probe(&proxy_server_url) {
+            tokio::time::timeout(Duration::from_secs(4), probe_exit_ip_via_proxy(&probe_url))
+                .await
+                .ok()
+                .and_then(Result::ok)
+        } else {
+            None
+        };
+
+        if let Some(exit) = probed {
+            if tz_is_empty_in_profile {
+                if let Some(live_tz) = exit.timezone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    effective_tz = live_tz.to_string();
+                }
+            }
+            if let Ok(mut inner) = state.inner.lock() {
+                inner
+                    .proxy_geo_cache
+                    .insert(cache_key.clone(), (exit.clone(), Instant::now()));
+            }
+            exit_info = Some(exit);
+        }
+    }
+
+    let resolved_geo =
+        launcher::resolve_profile_geolocation(&profile, &effective_tz, exit_info.as_ref());
+
+    let mut inner = state.inner.lock().unwrap();
     let target_url = url
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -953,18 +1045,19 @@ fn launch_profile_url_internal(
         &node_label,
         &effective_tz,
         &effective_locale,
+        resolved_geo,
         &target_url,
         state.logs.clone(),
     )
 }
 
 #[tauri::command]
-fn launch_browser_profile(
+async fn launch_browser_profile(
     state: State<'_, Arc<AppState>>,
     profile_id: String,
     url: Option<String>,
 ) -> Result<String, String> {
-    launch_profile_url_internal(state.inner(), &profile_id, url.as_deref())
+    launch_profile_url_internal(state.inner(), &profile_id, url.as_deref()).await
 }
 
 #[tauri::command]
@@ -1125,22 +1218,34 @@ async fn probe_node_exit(
     state: State<'_, Arc<AppState>>,
     node_id: String,
 ) -> Result<ExitIpInfo, String> {
-    let probe_port = {
+    let (probe_port, cache_key_port) = {
         let mut inner = state.inner.lock().unwrap();
         if !inner.singbox.is_running() {
             return Err("安全网关未启动，无法探测节点出口".into());
         }
         if node_id == inner.config.active_node_id {
-            SingBoxManager::probe_port(&inner.config)
+            (
+                SingBoxManager::probe_port(&inner.config),
+                Some(inner.config.browser_port),
+            )
         } else {
-            inner
+            let sec = inner
                 .active_secondary_ports
                 .get(&node_id)
                 .copied()
-                .ok_or_else(|| "该节点本地代理端口尚未激活，请先保存配置并重启网关".to_string())?
+                .ok_or_else(|| "该节点本地代理端口尚未激活，请先保存配置并重启网关".to_string())?;
+            (sec, Some(sec))
         }
     };
-    probe_exit_ip(probe_port).await
+    let exit = probe_exit_ip(probe_port).await?;
+    if let Some(p) = cache_key_port {
+        if let Ok(mut inner) = state.inner.lock() {
+            inner
+                .proxy_geo_cache
+                .insert(format!("127.0.0.1:{p}"), (exit.clone(), Instant::now()));
+        }
+    }
+    Ok(exit)
 }
 
 pub fn normalize_loopback_proxy_url_for_probe(raw: &str) -> Result<(String, String), String> {
@@ -1192,14 +1297,23 @@ pub fn normalize_loopback_proxy_url_for_probe(raw: &str) -> Result<(String, Stri
 }
 
 #[tauri::command]
-async fn probe_proxy_exit(proxy_url: String) -> Result<ExitIpInfo, String> {
+async fn probe_proxy_exit(
+    state: State<'_, Arc<AppState>>,
+    proxy_url: String,
+) -> Result<ExitIpInfo, String> {
     let (host_port, probe_url) = normalize_loopback_proxy_url_for_probe(&proxy_url)?;
     if !app_env::is_tcp_host_port_alive(&host_port) {
         return Err(format!(
             "本地代理端口 {host_port} 未在监听，请先启动 Clash Verge 或对应代理"
         ));
     }
-    probe_exit_ip_via_proxy(&probe_url).await
+    let exit = probe_exit_ip_via_proxy(&probe_url).await?;
+    if let Ok(mut inner) = state.inner.lock() {
+        inner
+            .proxy_geo_cache
+            .insert(host_port, (exit.clone(), Instant::now()));
+    }
+    Ok(exit)
 }
 
 #[derive(Clone, Debug)]
@@ -1554,6 +1668,7 @@ fn random_isolated_fingerprint(tz: String, locale: String) -> BrowserFingerprint
         webgl_renderer: gpu.1.into(),
         user_agent: None,
         noise_seed: seed,
+        ..BrowserFingerprintConfig::default()
     }
 }
 
@@ -1956,6 +2071,8 @@ async fn launch_account_browser(
             .map(str::to_string)
             .unwrap_or_else(|| resolved_loc.clone());
 
+        let resolved_geo =
+            launcher::resolve_profile_geolocation(&profile, &eff_tz, Some(&verified_exit));
         let cfg_clone = inner.config.clone();
         let launch_msg = inner.launcher.launch_browser_profile(
             &cfg_clone,
@@ -1964,6 +2081,7 @@ async fn launch_account_browser(
             &resolved.node_name,
             &eff_tz,
             &eff_loc,
+            resolved_geo,
             &target_url,
             state.logs.clone(),
         )?;
@@ -2337,7 +2455,7 @@ async fn resolve_url_pick(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("default");
-                let msg = launch_profile_url_internal(state.inner(), pid, Some(parsed.as_str()))?;
+                let msg = launch_profile_url_internal(state.inner(), pid, Some(parsed.as_str())).await?;
                 let target_label = {
                     let inner = state.inner.lock().unwrap();
                     inner
@@ -3396,6 +3514,7 @@ mod tests {
             launcher: ProcessLauncher::new(),
             last_exit_ip: None,
             verified_geo_cache: HashMap::new(),
+            proxy_geo_cache: HashMap::new(),
             active_secondary_ports: [("jp-home".to_string(), 17901)].into_iter().collect(),
             active_account_session: None,
             running_adspower_ids: HashSet::new(),

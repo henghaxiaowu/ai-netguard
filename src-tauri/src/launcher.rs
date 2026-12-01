@@ -1,20 +1,23 @@
+use crate::browser_cookies::{fetch_cdp_browser_ws_url, LoopbackWsClient};
 use crate::healthcheck::{encode_powershell_encoded_command, encode_utf8_b64};
 use crate::models::{
-    app_data_dir, default_browser_profiles, AppConfig, BrowserFingerprintMode, BrowserProfile,
-    DownloadProgress, LogBuffer,
+    app_data_dir, default_browser_profiles, AppConfig, BrowserFingerprintMode,
+    BrowserGeolocationMode, BrowserProfile, DownloadProgress, ExitIpInfo, LogBuffer,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use url::Url;
 use windows::Win32::Foundation::HANDLE;
@@ -104,6 +107,455 @@ impl KillOnCloseJob {
 struct RunningBrowserEntry {
     child: Child,
     cdp_port: u16,
+    geo_stop: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for RunningBrowserEntry {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.geo_stop {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedGeolocation {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub accuracy: f64,
+}
+
+pub fn fallback_coords_for_timezone(tz: &str) -> Option<(f64, f64)> {
+    match tz.trim().to_ascii_lowercase().as_str() {
+        "asia/singapore" => Some((1.3521, 103.8198)),
+        "asia/seoul" => Some((37.5665, 126.9780)),
+        "asia/tokyo" => Some((35.6762, 139.6503)),
+        "america/los_angeles" => Some((34.0522, -118.2437)),
+        "america/new_york" => Some((40.7128, -74.0060)),
+        "america/chicago" => Some((41.8781, -87.6298)),
+        "america/toronto" => Some((43.6532, -79.3832)),
+        "america/vancouver" => Some((49.2827, -123.1207)),
+        "europe/london" => Some((51.5074, -0.1278)),
+        "europe/berlin" | "europe/frankfurt" => Some((50.1109, 8.6821)),
+        "europe/paris" => Some((48.8566, 2.3522)),
+        "europe/amsterdam" => Some((52.3676, 4.9041)),
+        "europe/malta" => Some((35.8989, 14.5146)),
+        "asia/hong_kong" => Some((22.3193, 114.1694)),
+        "asia/taipei" => Some((25.0330, 121.5654)),
+        "australia/sydney" => Some((-33.8688, 151.2093)),
+        _ => None,
+    }
+}
+
+fn is_valid_coords(lat: f64, lon: f64) -> bool {
+    lat.is_finite()
+        && lon.is_finite()
+        && (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+        && !(lat == 0.0 && lon == 0.0)
+}
+
+pub fn resolve_profile_geolocation(
+    profile: &BrowserProfile,
+    effective_tz: &str,
+    exit_ip: Option<&ExitIpInfo>,
+) -> Option<ResolvedGeolocation> {
+    match profile.fingerprint.geolocation_mode {
+        BrowserGeolocationMode::Block => None,
+        BrowserGeolocationMode::Manual => {
+            let lat = profile.fingerprint.latitude?;
+            let lon = profile.fingerprint.longitude?;
+            if is_valid_coords(lat, lon) {
+                Some(ResolvedGeolocation {
+                    latitude: (lat * 10_000.0).round() / 10_000.0,
+                    longitude: (lon * 10_000.0).round() / 10_000.0,
+                    accuracy: 100.0,
+                })
+            } else {
+                None
+            }
+        }
+        BrowserGeolocationMode::AutoFollowNode => {
+            let (base_lat, base_lon) = exit_ip
+                .and_then(|e| e.latitude.zip(e.longitude))
+                .filter(|&(la, lo)| is_valid_coords(la, lo))
+                .or_else(|| fallback_coords_for_timezone(effective_tz))?;
+
+            let raw_seed = profile.fingerprint.noise_seed.trim();
+            let seed_src = if raw_seed.is_empty() {
+                profile.id.as_str()
+            } else {
+                raw_seed
+            };
+            let h1 = compute_fingerprint_seed_u32(seed_src);
+            let h2 = compute_fingerprint_seed_u32(&format!("{seed_src}:lon"));
+            let h3 = compute_fingerprint_seed_u32(&format!("{seed_src}:acc"));
+            let unit1 = ((h1 % 10_001) as f64 / 5_000.0) - 1.0; // -1.0 ..= +1.0
+            let unit2 = ((h2 % 10_001) as f64 / 5_000.0) - 1.0;
+            let lat = ((base_lat + unit1 * 0.004).clamp(-89.9, 89.9) * 10_000.0).round() / 10_000.0;
+            let lon =
+                ((base_lon + unit2 * 0.004).clamp(-179.9, 179.9) * 10_000.0).round() / 10_000.0;
+            let accuracy = 65.0 + (h3 % 81) as f64; // 65 ..= 145
+            Some(ResolvedGeolocation {
+                latitude: lat,
+                longitude: lon,
+                accuracy,
+            })
+        }
+    }
+}
+
+pub fn build_geo_guard_script(geo: ResolvedGeolocation) -> String {
+    format!(
+        r#"(() => {{
+  const TARGET_LAT = {lat:.6};
+  const TARGET_LON = {lon:.6};
+  const TARGET_ACC = {acc:.1};
+  if (globalThis.__aiNetguardGeoGuard) return;
+  try {{
+    Object.defineProperty(globalThis, "__aiNetguardGeoGuard", {{ value: true }});
+  }} catch {{
+    globalThis.__aiNetguardGeoGuard = true;
+  }}
+
+  const GeoProto = globalThis.Geolocation && globalThis.Geolocation.prototype;
+  if (!GeoProto) return;
+
+  function makeSpoofedPosition(ts) {{
+    const coordsProto = globalThis.GeolocationCoordinates
+      ? globalThis.GeolocationCoordinates.prototype
+      : Object.prototype;
+    const coords = Object.create(coordsProto, {{
+      latitude: {{ value: TARGET_LAT, enumerable: true }},
+      longitude: {{ value: TARGET_LON, enumerable: true }},
+      accuracy: {{ value: TARGET_ACC, enumerable: true }},
+      altitude: {{ value: null, enumerable: true }},
+      altitudeAccuracy: {{ value: null, enumerable: true }},
+      heading: {{ value: null, enumerable: true }},
+      speed: {{ value: null, enumerable: true }},
+    }});
+    const posProto = globalThis.GeolocationPosition
+      ? globalThis.GeolocationPosition.prototype
+      : Object.prototype;
+    return Object.create(posProto, {{
+      coords: {{ value: coords, enumerable: true }},
+      timestamp: {{ value: typeof ts === "number" ? ts : Date.now(), enumerable: true }},
+    }});
+  }}
+
+  function wrapSuccess(cb) {{
+    if (typeof cb !== "function") return cb;
+    return function guardedSuccess(pos) {{
+      try {{
+        const c = pos && pos.coords;
+        if (
+          c &&
+          Number.isFinite(c.latitude) &&
+          Number.isFinite(c.longitude) &&
+          Math.abs(c.latitude - TARGET_LAT) <= 0.02 &&
+          Math.abs(c.longitude - TARGET_LON) <= 0.02
+        ) {{
+          return cb.call(this, pos);
+        }}
+        return cb.call(this, makeSpoofedPosition(pos && pos.timestamp));
+      }} catch {{
+        return cb.call(this, makeSpoofedPosition(Date.now()));
+      }}
+    }};
+  }}
+
+  for (const method of ["getCurrentPosition", "watchPosition"]) {{
+    const orig = GeoProto[method];
+    if (typeof orig !== "function") continue;
+    try {{
+      Object.defineProperty(GeoProto, method, {{
+        value: function(success, error, options) {{
+          return orig.call(this, wrapSuccess(success), error, options);
+        }},
+        configurable: true,
+        writable: true,
+      }});
+    }} catch {{}}
+  }}
+}})();
+"#,
+        lat = geo.latitude,
+        lon = geo.longitude,
+        acc = geo.accuracy
+    )
+}
+
+pub fn write_profile_geo_guard_extension_to(
+    ext_dir: &Path,
+    profile_id: &str,
+    geo: ResolvedGeolocation,
+) -> Result<PathBuf, String> {
+    let safe_id = sanitize_profile_id(profile_id)?;
+    fs::create_dir_all(ext_dir).map_err(|e| format!("创建定位防护扩展目录失败: {e}"))?;
+    let manifest = json!({
+        "manifest_version": 3,
+        "name": format!("AI NetGuard Geo Guard ({safe_id})"),
+        "version": "1.0.0",
+        "description": "Prevents host geolocation leaks by enforcing node coordinates at document_start.",
+        "content_scripts": [{
+            "matches": ["<all_urls>"],
+            "js": ["geo_guard.js"],
+            "run_at": "document_start",
+            "all_frames": true,
+            "match_about_blank": true,
+            "world": "MAIN"
+        }]
+    });
+    fs::write(
+        ext_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("写入定位防护 manifest.json 失败: {e}"))?;
+    fs::write(ext_dir.join("geo_guard.js"), build_geo_guard_script(geo))
+        .map_err(|e| format!("写入 geo_guard.js 失败: {e}"))?;
+    Ok(ext_dir.to_path_buf())
+}
+
+pub fn ensure_profile_geo_guard_extension(
+    profile_id: &str,
+    geo: ResolvedGeolocation,
+) -> Result<PathBuf, String> {
+    let safe_id = sanitize_profile_id(profile_id)?;
+    let ext_dir = app_data_dir().join("geo-guard-exts").join(&safe_id);
+    write_profile_geo_guard_extension_to(&ext_dir, &safe_id, geo)
+}
+
+fn send_geo_override(
+    ws: &mut LoopbackWsClient,
+    next_id: &mut u64,
+    session_id: &str,
+    geo: ResolvedGeolocation,
+) -> Result<(), String> {
+    let id = *next_id;
+    *next_id += 1;
+    ws.send_cdp_command(
+        id,
+        Some(session_id),
+        "Emulation.setGeolocationOverride",
+        json!({
+            "latitude": geo.latitude,
+            "longitude": geo.longitude,
+            "accuracy": geo.accuracy
+        }),
+    )
+}
+
+fn spawn_cdp_geolocation_keeper(
+    profile_id: String,
+    cdp_port: u16,
+    geo: ResolvedGeolocation,
+    stop_flag: Arc<AtomicBool>,
+    logs: Arc<LogBuffer>,
+) {
+    let thread_name = format!("cdp-geo-{profile_id}");
+    let geo_guard_script = build_geo_guard_script(geo);
+    let _ = std::thread::Builder::new().name(thread_name).spawn(move || {
+        let mut logged_once = false;
+        let mut reconnect_attempts = 0u8;
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            let mut ws_url = None;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                if stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok(u) = fetch_cdp_browser_ws_url(cdp_port) {
+                    ws_url = Some(u);
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+
+            let Some(ws_url) = ws_url else {
+                return;
+            };
+
+            let Ok(mut ws) = LoopbackWsClient::connect(&ws_url, cdp_port) else {
+                reconnect_attempts += 1;
+                if reconnect_attempts > 2 || stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            };
+
+            ws.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut next_id = 1u64;
+            if ws
+                .send_cdp_command(
+                    next_id,
+                    None,
+                    "Target.setAutoAttach",
+                    json!({
+                        "autoAttach": true,
+                        "waitForDebuggerOnStart": false,
+                        "flatten": true
+                    }),
+                )
+                .is_err()
+            {
+                reconnect_attempts += 1;
+                if reconnect_attempts > 2 || stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            next_id += 1;
+
+            let mut active_sessions: HashSet<String> = HashSet::new();
+            let mut last_reassert = Instant::now();
+            let mut disconnected = false;
+            while !stop_flag.load(Ordering::Relaxed) {
+                match ws.read_text_message_timeout() {
+                    Ok(None) => {
+                        if !active_sessions.is_empty()
+                            && last_reassert.elapsed() >= Duration::from_millis(1500)
+                        {
+                            for sid in &active_sessions {
+                                if send_geo_override(&mut ws, &mut next_id, sid, geo).is_err() {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                            if disconnected {
+                                break;
+                            }
+                            last_reassert = Instant::now();
+                        }
+                    }
+                    Ok(Some(text)) => {
+                        let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                            continue;
+                        };
+                        match msg.get("method").and_then(Value::as_str) {
+                            Some("Target.attachedToTarget") => {
+                                if let Some(params) = msg.get("params") {
+                                    let session_id =
+                                        params.get("sessionId").and_then(Value::as_str);
+                                    let target_info = params.get("targetInfo");
+                                    let target_type = target_info
+                                        .and_then(|t| t.get("type"))
+                                        .and_then(Value::as_str);
+                                    let target_url = target_info
+                                        .and_then(|t| t.get("url"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if let Some(sid) = session_id {
+                                        if matches!(target_type, Some("page") | Some("iframe"))
+                                            && !target_url.starts_with("devtools://")
+                                        {
+                                            active_sessions.insert(sid.to_string());
+                                            let send_res =
+                                                send_geo_override(&mut ws, &mut next_id, sid, geo);
+                                            if send_res.is_ok() && !logged_once {
+                                                logged_once = true;
+                                                logs.push(format!(
+                                                    "[位置跟随] 已通过本地 CDP + JS 防护为环境 [{profile_id}] 注入节点坐标 ({:.4}, {:.4}, ±{:.0}m)",
+                                                    geo.latitude, geo.longitude, geo.accuracy
+                                                ));
+                                            }
+                                            if send_res.is_err() {
+                                                disconnected = true;
+                                                break;
+                                            }
+                                            if target_type == Some("page") {
+                                                if ws
+                                                    .send_cdp_command(
+                                                        next_id,
+                                                        Some(sid),
+                                                        "Page.addScriptToEvaluateOnNewDocument",
+                                                        json!({ "source": geo_guard_script }),
+                                                    )
+                                                    .is_err()
+                                                {
+                                                    disconnected = true;
+                                                    break;
+                                                }
+                                                next_id += 1;
+                                                if ws
+                                                    .send_cdp_command(
+                                                        next_id,
+                                                        Some(sid),
+                                                        "Target.setAutoAttach",
+                                                        json!({
+                                                            "autoAttach": true,
+                                                            "waitForDebuggerOnStart": false,
+                                                            "flatten": true
+                                                        }),
+                                                    )
+                                                    .is_err()
+                                                {
+                                                    disconnected = true;
+                                                    break;
+                                                }
+                                                next_id += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Some("Target.detachedFromTarget") => {
+                                if let Some(detached_sid) = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("sessionId"))
+                                    .and_then(Value::as_str)
+                                {
+                                    active_sessions.remove(detached_sid);
+                                    for sid in &active_sessions {
+                                        if send_geo_override(&mut ws, &mut next_id, sid, geo)
+                                            .is_err()
+                                        {
+                                            disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                    if disconnected {
+                                        break;
+                                    }
+                                    last_reassert = Instant::now();
+                                }
+                            }
+                            _ => {}
+                        }
+                        if !active_sessions.is_empty()
+                            && last_reassert.elapsed() >= Duration::from_millis(1500)
+                        {
+                            for sid in &active_sessions {
+                                if send_geo_override(&mut ws, &mut next_id, sid, geo).is_err() {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                            if disconnected {
+                                break;
+                            }
+                            last_reassert = Instant::now();
+                        }
+                    }
+                    Err(_) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+
+            if !disconnected || stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            reconnect_attempts += 1;
+            if reconnect_attempts > 2 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
 }
 
 pub fn pick_free_loopback_port() -> Result<u16, String> {
@@ -175,6 +627,9 @@ impl ProcessLauncher {
 
     pub fn close_browser_profile(&mut self, profile_id: &str) -> bool {
         if let Some(mut entry) = self.browser_children.remove(profile_id) {
+            if let Some(stop) = &entry.geo_stop {
+                stop.store(true, Ordering::Relaxed);
+            }
             if matches!(entry.child.try_wait(), Ok(None)) {
                 let _ = entry.child.kill();
                 let _ = entry.child.wait();
@@ -377,6 +832,7 @@ impl ProcessLauncher {
         &mut self,
         cfg: &AppConfig,
         target_url: &str,
+        exit_ip: Option<&ExitIpInfo>,
         logs: Arc<LogBuffer>,
     ) -> Result<String, String> {
         let profile = cfg
@@ -398,6 +854,7 @@ impl ProcessLauncher {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .or_else(|| bound_node.and_then(|n| n.timezone.as_deref()).map(str::trim).filter(|s| !s.is_empty()))
+            .or_else(|| exit_ip.and_then(|e| e.timezone.as_deref()).map(str::trim).filter(|s| !s.is_empty()))
             .unwrap_or("Asia/Seoul")
             .to_string();
         let locale = profile
@@ -413,6 +870,7 @@ impl ProcessLauncher {
             .map(|n| n.name.clone())
             .unwrap_or_else(|| "主出口".into());
 
+        let resolved_geo = resolve_profile_geolocation(&profile, &tz, exit_ip);
         let proxy_url = format!("socks5://127.0.0.1:{}", cfg.browser_port);
         self.launch_browser_profile(
             cfg,
@@ -421,11 +879,13 @@ impl ProcessLauncher {
             &node_label,
             &tz,
             &locale,
+            resolved_geo,
             target_url,
             logs,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn launch_browser_profile(
         &mut self,
         cfg: &AppConfig,
@@ -434,6 +894,7 @@ impl ProcessLauncher {
         node_label: &str,
         effective_tz: &str,
         effective_locale: &str,
+        resolved_geo: Option<ResolvedGeolocation>,
         target_url: &str,
         logs: Arc<LogBuffer>,
     ) -> Result<String, String> {
@@ -458,7 +919,8 @@ impl ProcessLauncher {
             BrowserFingerprintMode::IsolatedFingerprint
         ) || cfg.align_fingerprint;
         let locale_for_prefs = should_align.then_some(effective_locale);
-        harden_browser_preferences(&profile_dir, locale_for_prefs)?;
+        let geolocation_block = resolved_geo.is_none();
+        harden_browser_preferences(&profile_dir, locale_for_prefs, geolocation_block)?;
 
         // If this exact profile window is already running, opening the URL passes a new tab
         // into that profile's isolated process without affecting any other profile.
@@ -493,6 +955,16 @@ impl ProcessLauncher {
                 None
             }
         };
+        let geo_guard_ext_opt = match resolved_geo {
+            Some(geo) => match ensure_profile_geo_guard_extension(&profile.id, geo) {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    logs.push(format!("生成浏览器定位防护扩展失败（已跳过，继续由 CDP 注入）: {err}"));
+                    None
+                }
+            },
+            None => None,
+        };
 
         let cdp_port = pick_free_loopback_port()?;
         let args = build_browser_launch_args(
@@ -505,6 +977,7 @@ impl ProcessLauncher {
             cfg.align_fingerprint,
             cws_ext_opt.as_deref(),
             ntp_ext_opt.as_deref(),
+            geo_guard_ext_opt.as_deref(),
             legacy_ext_dir.as_deref(),
             Some(cdp_port),
             target_url,
@@ -517,9 +990,24 @@ impl ProcessLauncher {
             .spawn()
             .map_err(|e| format!("启动浏览器环境 [{}] 失败: {e}", profile.name))?;
         self.assign_to_job(&child);
+        let geo_stop = resolved_geo.map(|geo| {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            spawn_cdp_geolocation_keeper(
+                profile.id.clone(),
+                cdp_port,
+                geo,
+                stop_flag.clone(),
+                logs.clone(),
+            );
+            stop_flag
+        });
         self.browser_children.insert(
             profile.id.clone(),
-            RunningBrowserEntry { child, cdp_port },
+            RunningBrowserEntry {
+                child,
+                cdp_port,
+                geo_stop,
+            },
         );
 
         let engine_label = if is_fp {
@@ -531,8 +1019,12 @@ impl ProcessLauncher {
             BrowserFingerprintMode::CleanAlign => "纯净对齐",
             BrowserFingerprintMode::IsolatedFingerprint => "完整独立指纹",
         };
+        let geo_label = match resolved_geo {
+            Some(g) => format!("位置跟随: {:.4},{:.4}", g.latitude, g.longitude),
+            None => "位置: 硬禁止".to_string(),
+        };
         logs.push(format!(
-            "已启动 [{engine_label}] 浏览器环境 [{}] ({mode_label}, 出口: {node_label}, 代理 {proxy_server_url}) -> {target_url}",
+            "已启动 [{engine_label}] 浏览器环境 [{}] ({mode_label}, {geo_label}, 出口: {node_label}, 代理 {proxy_server_url}) -> {target_url}",
             profile.name
         ));
         Ok(format!(
@@ -1335,7 +1827,7 @@ pub async fn download_and_install_browser(
     .await
     .map_err(|e| e.to_string())??;
 
-    let _ = harden_browser_preferences(&app_data_dir().join("browser-profile-fp"), None);
+    let _ = harden_browser_preferences(&app_data_dir().join("browser-profile-fp"), None, true);
 
     let _ = app.emit(
         "browser-download-progress",
@@ -1422,16 +1914,33 @@ fn copy_if_changed(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn ensure_object_entry<'a>(
+    map: &'a mut serde_json::Map<String, Value>,
+    key: &str,
+) -> &'a mut serde_json::Map<String, Value> {
+    if !map.get(key).is_some_and(Value::is_object) {
+        map.insert(key.to_string(), json!({}));
+    }
+    map.get_mut(key)
+        .and_then(Value::as_object_mut)
+        .expect("object inserted")
+}
+
 fn harden_browser_preferences(
     profile_dir: &Path,
     locale: Option<&str>,
+    geolocation_block: bool,
 ) -> Result<(), String> {
     let default_dir = profile_dir.join("Default");
     fs::create_dir_all(&default_dir).map_err(|e| e.to_string())?;
-    harden_preferences_file(&default_dir.join("Preferences"), locale)
+    harden_preferences_file(&default_dir.join("Preferences"), locale, geolocation_block)
 }
 
-fn harden_preferences_file(pref_path: &Path, locale: Option<&str>) -> Result<(), String> {
+fn harden_preferences_file(
+    pref_path: &Path,
+    locale: Option<&str>,
+    geolocation_block: bool,
+) -> Result<(), String> {
     if let Some(parent) = pref_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
@@ -1444,6 +1953,9 @@ fn harden_preferences_file(pref_path: &Path, locale: Option<&str>) -> Result<(),
     } else {
         json!({})
     };
+    if !root.is_object() {
+        root = json!({});
+    }
 
     root["dns_over_https"] = json!({ "mode": "off" });
     root["webrtc"] = json!({ "ip_handling_policy": "disable_non_proxied_udp" });
@@ -1451,6 +1963,18 @@ fn harden_preferences_file(pref_path: &Path, locale: Option<&str>) -> Result<(),
     root["safebrowsing"] = json!({ "enabled": false });
     if let Some(loc) = locale {
         root["intl"] = json!({ "accept_languages": build_accept_languages(loc) });
+    }
+
+    if let Some(root_obj) = root.as_object_mut() {
+        let profile_obj = ensure_object_entry(root_obj, "profile");
+        let default_vals = ensure_object_entry(profile_obj, "default_content_setting_values");
+        default_vals.insert(
+            "geolocation".into(),
+            json!(if geolocation_block { 2 } else { 3 }),
+        );
+        let content_settings = ensure_object_entry(profile_obj, "content_settings");
+        let exceptions = ensure_object_entry(content_settings, "exceptions");
+        exceptions.insert("geolocation".into(), json!({}));
     }
 
     let pretty = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
@@ -1568,11 +2092,22 @@ pub fn build_accept_languages(locale: &str) -> String {
 
 const NTP_MANIFEST_JSON: &str = r#"{
   "manifest_version": 3,
-  "name": "AI NetGuard New Tab",
-  "version": "1.0.0",
-  "description": "Clean offline Google Chrome-style New Tab page for AI NetGuard browser profiles.",
+  "name": "AI NetGuard New Tab & Search",
+  "version": "1.1.0",
+  "description": "Clean offline Google Chrome-style New Tab page and Google omnibox search for AI NetGuard browser profiles.",
   "chrome_url_overrides": {
     "newtab": "newtab.html"
+  },
+  "chrome_settings_overrides": {
+    "search_provider": {
+      "name": "Google",
+      "keyword": "google.com",
+      "search_url": "https://www.google.com/search?q={searchTerms}",
+      "favicon_url": "https://www.google.com/favicon.ico",
+      "suggest_url": "https://www.google.com/complete/search?client=chrome&q={searchTerms}",
+      "encoding": "UTF-8",
+      "is_default": true
+    }
   }
 }
 "#;
@@ -2264,6 +2799,7 @@ pub fn build_browser_launch_args(
     align_fingerprint: bool,
     cws_ext_dir: Option<&Path>,
     ntp_ext_dir: Option<&Path>,
+    geo_guard_ext_dir: Option<&Path>,
     legacy_ext_dir: Option<&Path>,
     cdp_port: Option<u16>,
     target_url: &str,
@@ -2337,6 +2873,9 @@ pub fn build_browser_launch_args(
         if let Some(ntp) = ntp_ext_dir {
             ext_paths.push(ntp.display().to_string());
         }
+        if let Some(geo_ext) = geo_guard_ext_dir {
+            ext_paths.push(geo_ext.display().to_string());
+        }
         if !ext_paths.is_empty() {
             args.push("--disable-features=DisableLoadExtensionCommandLineSwitch".to_string());
             args.push(format!("--load-extension={}", ext_paths.join(",")));
@@ -2354,6 +2893,9 @@ pub fn build_browser_launch_args(
         }
         if let Some(ntp) = ntp_ext_dir {
             ext_paths.push(ntp.display().to_string());
+        }
+        if let Some(geo_ext) = geo_guard_ext_dir {
+            ext_paths.push(geo_ext.display().to_string());
         }
         if !ext_paths.is_empty() {
             args.push("--disable-features=DisableLoadExtensionCommandLineSwitch".to_string());
@@ -2953,6 +3495,7 @@ mod tests {
         let prof_dir = PathBuf::from(r"C:\Temp\bp-test");
         let cws_dir = PathBuf::from(r"C:\Temp\cws-ext");
         let ntp_dir = PathBuf::from(r"C:\Temp\ntp-ext");
+        let geo_dir = PathBuf::from(r"C:\Temp\geo-ext");
         let legacy_dir = PathBuf::from(r"C:\Temp\legacy-ext");
 
         let mut clean_profile = default_browser_profiles().into_iter().next().unwrap();
@@ -2969,6 +3512,7 @@ mod tests {
             true,
             Some(&cws_dir),
             Some(&ntp_dir),
+            Some(&geo_dir),
             None,
             Some(19555),
             "https://claude.ai",
@@ -2985,9 +3529,10 @@ mod tests {
         assert!(clean_args.contains(&"--disable-spoofing=font,audio,canvas,clientrects,gpu".to_string()));
         assert!(clean_args.iter().any(|a| a.starts_with("--fingerprint=")));
         assert!(clean_args.contains(&format!(
-            "--load-extension={},{}",
+            "--load-extension={},{},{}",
             cws_dir.display(),
-            ntp_dir.display()
+            ntp_dir.display(),
+            geo_dir.display()
         )));
         assert!(clean_args.contains(&"--extension-mime-request-handling=always-prompt-for-install".to_string()));
         assert!(clean_args.contains(&"--remote-debugging-port=19555".to_string()));
@@ -3012,6 +3557,7 @@ mod tests {
             Some(&ntp_dir),
             None,
             None,
+            None,
             "https://accounts.google.com/",
         );
         assert!(!iso_args.iter().any(|a| a.starts_with("--disable-spoofing=")));
@@ -3030,6 +3576,7 @@ mod tests {
             true,
             Some(&cws_dir),
             Some(&ntp_dir),
+            None,
             Some(&legacy_dir),
             None,
             "https://claude.ai",
@@ -3063,6 +3610,14 @@ mod tests {
             manifest["chrome_url_overrides"]["newtab"],
             json!("newtab.html")
         );
+        assert_eq!(
+            manifest["chrome_settings_overrides"]["search_provider"]["search_url"],
+            json!("https://www.google.com/search?q={searchTerms}")
+        );
+        assert_eq!(
+            manifest["chrome_settings_overrides"]["search_provider"]["is_default"],
+            json!(true)
+        );
         assert!(manifest.get("permissions").is_none());
         assert!(manifest.get("host_permissions").is_none());
         assert!(manifest.get("content_scripts").is_none());
@@ -3072,6 +3627,155 @@ mod tests {
         assert!(html.contains(r#"<script defer src="newtab.js"></script>"#));
         assert!(base.join("newtab.css").exists());
         assert!(base.join("newtab.js").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_profile_geolocation_supports_auto_manual_and_block() {
+        let mut profile = default_browser_profiles().into_iter().next().unwrap();
+        profile.id = "bp-sg".into();
+        profile.fingerprint.noise_seed = "seed-sg-01".into();
+
+        let exit_sg = ExitIpInfo {
+            ip: "1.2.3.4".into(),
+            country: Some("Singapore".into()),
+            country_code: Some("SG".into()),
+            region: None,
+            city: Some("Singapore".into()),
+            latitude: Some(1.3667),
+            longitude: Some(103.8),
+            timezone: Some("Asia/Singapore".into()),
+            isp: None,
+            org: None,
+            asn: None,
+            latency_ms: Some(42),
+            verified_at: "00:00:00".into(),
+        };
+
+        // 1. AutoFollowNode with probed coords applies deterministic jitter near SG
+        profile.fingerprint.geolocation_mode = BrowserGeolocationMode::AutoFollowNode;
+        let g1 = resolve_profile_geolocation(&profile, "Asia/Singapore", Some(&exit_sg)).unwrap();
+        let g2 = resolve_profile_geolocation(&profile, "Asia/Singapore", Some(&exit_sg)).unwrap();
+        assert_eq!(g1, g2);
+        assert!((g1.latitude - 1.3667).abs() <= 0.0041);
+        assert!((g1.longitude - 103.8).abs() <= 0.0041);
+        assert!((65.0..=145.0).contains(&g1.accuracy));
+
+        // 2. AutoFollowNode without exit_ip falls back to timezone table, unknown tz fails closed
+        let g_tz = resolve_profile_geolocation(&profile, "Asia/Tokyo", None).unwrap();
+        assert!((g_tz.latitude - 35.6762).abs() <= 0.0041);
+        assert!((g_tz.longitude - 139.6503).abs() <= 0.0041);
+        assert!(resolve_profile_geolocation(&profile, "Mars/Olympus", None).is_none());
+
+        // 3. Manual mode uses valid coordinates and fails closed on invalid/missing ones
+        profile.fingerprint.geolocation_mode = BrowserGeolocationMode::Manual;
+        profile.fingerprint.latitude = Some(37.5665);
+        profile.fingerprint.longitude = Some(126.9780);
+        let g_man = resolve_profile_geolocation(&profile, "Asia/Seoul", None).unwrap();
+        assert_eq!(g_man.latitude, 37.5665);
+        assert_eq!(g_man.longitude, 126.9780);
+        profile.fingerprint.latitude = Some(0.0);
+        profile.fingerprint.longitude = Some(0.0);
+        assert!(resolve_profile_geolocation(&profile, "Asia/Seoul", None).is_none());
+
+        // 4. Block mode always returns None
+        profile.fingerprint.geolocation_mode = BrowserGeolocationMode::Block;
+        assert!(resolve_profile_geolocation(&profile, "Asia/Singapore", Some(&exit_sg)).is_none());
+    }
+
+    #[test]
+    fn harden_preferences_file_controls_geolocation_and_preserves_profile_keys() {
+        let p = std::env::temp_dir().join(format!(
+            "ng-test-geo-prefs-{}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &p,
+            r#"{
+              "profile": {
+                "name": "KR 韩国Z01",
+                "exit_type": "Normal",
+                "default_content_setting_values": { "notifications": 2 },
+                "content_settings": {
+                  "exceptions": {
+                    "geolocation": { "https://www.google.com,*": { "setting": 1 } },
+                    "notifications": { "https://example.com,*": { "setting": 1 } }
+                  }
+                }
+              }
+            }"#,
+        )
+        .unwrap();
+
+        // Block mode sets geolocation = 2, clears stale exceptions, preserves name & notifications
+        harden_preferences_file(&p, Some("en-US"), true).unwrap();
+        let out_block: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(out_block["profile"]["name"], "KR 韩国Z01");
+        assert_eq!(out_block["profile"]["exit_type"], "Normal");
+        assert_eq!(
+            out_block["profile"]["default_content_setting_values"]["notifications"],
+            2
+        );
+        assert_eq!(
+            out_block["profile"]["default_content_setting_values"]["geolocation"],
+            2
+        );
+        assert_eq!(
+            out_block["profile"]["content_settings"]["exceptions"]["geolocation"],
+            json!({})
+        );
+        assert!(
+            out_block["profile"]["content_settings"]["exceptions"]["notifications"]
+                .as_object()
+                .is_some_and(|m| !m.is_empty())
+        );
+
+        // CDP follow mode sets geolocation = 3 (ask/override), still keeps stale exceptions cleared
+        harden_preferences_file(&p, Some("en-US"), false).unwrap();
+        let out_ask: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert_eq!(
+            out_ask["profile"]["default_content_setting_values"]["geolocation"],
+            3
+        );
+        assert_eq!(
+            out_ask["profile"]["content_settings"]["exceptions"]["geolocation"],
+            json!({})
+        );
+        let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn geo_guard_extension_writes_main_world_document_start_script() {
+        let base = std::env::temp_dir().join(format!(
+            "ai-netguard-geoguard-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let geo = ResolvedGeolocation {
+            latitude: 1.3521,
+            longitude: 103.8198,
+            accuracy: 95.0,
+        };
+        let written = write_profile_geo_guard_extension_to(&base, "bp-sg-test", geo).unwrap();
+        assert_eq!(written, base);
+
+        let manifest_raw = fs::read_to_string(base.join("manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest["manifest_version"], json!(3));
+        assert_eq!(manifest["content_scripts"][0]["run_at"], json!("document_start"));
+        assert_eq!(manifest["content_scripts"][0]["world"], json!("MAIN"));
+        assert_eq!(manifest["content_scripts"][0]["all_frames"], json!(true));
+        assert!(manifest.get("permissions").is_none());
+
+        let js = fs::read_to_string(base.join("geo_guard.js")).unwrap();
+        assert!(js.contains("1.352100"));
+        assert!(js.contains("103.819800"));
+        assert!(js.contains("getCurrentPosition"));
+        assert!(js.contains("watchPosition"));
+        assert!(js.contains("__aiNetguardGeoGuard"));
 
         let _ = fs::remove_dir_all(&base);
     }

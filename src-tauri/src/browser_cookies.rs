@@ -490,7 +490,7 @@ fn read_http_response(stream: &mut TcpStream) -> Result<(String, Vec<u8>, Vec<u8
     Ok((header_str, body, remainder))
 }
 
-fn fetch_cdp_browser_ws_url(port: u16) -> Result<String, String> {
+pub(crate) fn fetch_cdp_browser_ws_url(port: u16) -> Result<String, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
         .map_err(|e| format!("连接本地 CDP 端口 127.0.0.1:{port} 失败: {e}"))?;
@@ -518,13 +518,13 @@ fn fetch_cdp_browser_ws_url(port: u16) -> Result<String, String> {
     Ok(ws_url.to_string())
 }
 
-struct LoopbackWsClient {
+pub(crate) struct LoopbackWsClient {
     stream: TcpStream,
     buf: Vec<u8>,
 }
 
 impl LoopbackWsClient {
-    fn connect(ws_url_str: &str, expected_port: u16) -> Result<Self, String> {
+    pub(crate) fn connect(ws_url_str: &str, expected_port: u16) -> Result<Self, String> {
         let parsed = url::Url::parse(ws_url_str)
             .map_err(|e| format!("无效的 CDP WebSocket URL: {e}"))?;
         if parsed.scheme() != "ws" {
@@ -609,7 +609,11 @@ impl LoopbackWsClient {
         Ok(out)
     }
 
-    fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
+    pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) {
+        let _ = self.stream.set_read_timeout(timeout);
+    }
+
+    pub(crate) fn send_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), String> {
         let mut frame = Vec::with_capacity(payload.len() + 14);
         frame.push(0x80 | (opcode & 0x0F));
         let len = payload.len();
@@ -635,11 +639,50 @@ impl LoopbackWsClient {
         Ok(())
     }
 
-    fn send_text(&mut self, text: &str) -> Result<(), String> {
+    pub(crate) fn send_text(&mut self, text: &str) -> Result<(), String> {
         self.send_frame(0x1, text.as_bytes())
     }
 
-    fn read_text_message(&mut self) -> Result<String, String> {
+    pub(crate) fn send_cdp_command(
+        &mut self,
+        id: u64,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<(), String> {
+        let mut req = serde_json::Map::new();
+        req.insert("id".into(), json!(id));
+        req.insert("method".into(), Value::String(method.to_string()));
+        req.insert("params".into(), params);
+        if let Some(sid) = session_id {
+            req.insert("sessionId".into(), Value::String(sid.to_string()));
+        }
+        self.send_text(&Value::Object(req).to_string())
+    }
+
+    pub(crate) fn read_text_message_timeout(&mut self) -> Result<Option<String>, String> {
+        if self.buf.len() < 2 {
+            let mut tmp = [0u8; 4096];
+            match self.stream.read(&mut tmp) {
+                Ok(0) => return Err("CDP WebSocket 连接意外断开".into()),
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                }
+                Err(e) => return Err(format!("读取 WebSocket 数据失败: {e}")),
+            }
+        }
+        self.read_text_message().map(Some)
+    }
+
+    pub(crate) fn read_text_message(&mut self) -> Result<String, String> {
         let mut assembled: Vec<u8> = Vec::new();
         let mut in_text_fragments = false;
 
@@ -707,7 +750,7 @@ impl LoopbackWsClient {
         }
     }
 
-    fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Value, String> {
+    pub(crate) fn call(&mut self, id: u64, method: &str, params: Value) -> Result<Value, String> {
         let req = json!({
             "id": id,
             "method": method,

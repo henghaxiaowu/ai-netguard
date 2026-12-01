@@ -29,6 +29,7 @@ import type {
   BrowserCookieRecord,
   BrowserFingerprintConfig,
   BrowserFingerprintMode,
+  BrowserGeolocationMode,
   BrowserProfile,
   ClashVergeNodesSnapshot,
   DownloadProgress,
@@ -109,6 +110,13 @@ const SCREEN_PRESETS: { width: number; height: number; dpr: number }[] = [
 
 const HW_CONCURRENCY_OPTIONS = [4, 8, 12, 16];
 const DEVICE_MEMORY_OPTIONS = [8, 16, 32];
+
+const GEO_PRESETS: { label: string; lat: number; lon: number }[] = [
+  { label: "新加坡", lat: 1.3521, lon: 103.8198 },
+  { label: "首尔", lat: 37.5665, lon: 126.978 },
+  { label: "东京", lat: 35.6762, lon: 139.6503 },
+  { label: "洛杉矶", lat: 34.0522, lon: -118.2437 },
+];
 
 const HOMEPAGE_SHORTCUTS = [
   { label: "Claude", url: "https://claude.ai" },
@@ -207,6 +215,7 @@ function generateConsistentFingerprint(
     webglRenderer: gpu.renderer,
     userAgent: undefined,
     noiseSeed: `ng-${randomHexSeed(6)}`,
+    geolocationMode: "auto_follow_node",
   };
 }
 
@@ -309,6 +318,7 @@ export function BrowserProfilesView({
           webglRenderer:
             "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
           noiseSeed: "ng-default-seed",
+          geolocationMode: "auto_follow_node",
         },
         notes: "默认跟随活跃主出口节点，使用纯净时区与语言对齐",
       },
@@ -534,6 +544,29 @@ export function BrowserProfilesView({
       return;
     }
 
+    const geoMode: BrowserGeolocationMode =
+      form.fingerprint.geolocationMode ?? "auto_follow_node";
+    let cleanLat = form.fingerprint.latitude ?? undefined;
+    let cleanLon = form.fingerprint.longitude ?? undefined;
+    if (geoMode === "manual") {
+      if (
+        typeof cleanLat !== "number" ||
+        !Number.isFinite(cleanLat) ||
+        cleanLat < -90 ||
+        cleanLat > 90 ||
+        typeof cleanLon !== "number" ||
+        !Number.isFinite(cleanLon) ||
+        cleanLon < -180 ||
+        cleanLon > 180 ||
+        (cleanLat === 0 && cleanLon === 0)
+      ) {
+        setFormError(
+          "手动固定坐标模式下请填写有效的纬度 (-90 ~ 90) 与经度 (-180 ~ 180)",
+        );
+        return;
+      }
+    }
+
     let finalNodeId: string | null = form.nodeId?.trim() || null;
     let finalCustomProxy: string | null = null;
     if (exitSource === "custom_proxy") {
@@ -567,6 +600,9 @@ export function BrowserProfilesView({
           form.fingerprint.webglRenderer.trim() ||
           "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
         noiseSeed: form.fingerprint.noiseSeed.trim() || `ng-${randomHexSeed(6)}`,
+        geolocationMode: geoMode,
+        latitude: cleanLat,
+        longitude: cleanLon,
       },
     };
 
@@ -905,15 +941,27 @@ export function BrowserProfilesView({
         setNodeProbeResults((prev) => ({ ...prev, [targetNodeId]: info }));
       }
       const matched = inferTimezoneLocaleFromExit(info);
+      const hasCoords =
+        typeof info.latitude === "number" &&
+        Number.isFinite(info.latitude) &&
+        typeof info.longitude === "number" &&
+        Number.isFinite(info.longitude) &&
+        !(info.latitude === 0 && info.longitude === 0);
       setForm((prev) => ({
         ...prev,
         fingerprint: {
           ...prev.fingerprint,
           timezone: matched.timezone,
+          ...(hasCoords
+            ? { latitude: info.latitude, longitude: info.longitude }
+            : {}),
         },
       }));
+      const coordDesc = hasCoords
+        ? ` · 坐标 ${info.latitude!.toFixed(4)}, ${info.longitude!.toFixed(4)}`
+        : "";
       onNotify(
-        `已按出口 IP ${info.ip} (${info.countryCode || "--"}) 自动匹配时区: ${matched.timezone}（语言保持 ${form.fingerprint.locale || "跟随节点"}）`,
+        `已按出口 IP ${info.ip} (${info.countryCode || "--"}) 自动匹配时区: ${matched.timezone}${coordDesc}（语言保持 ${form.fingerprint.locale || "跟随节点"}）`,
       );
     } catch (err) {
       setFormError(`自动匹配时区失败: ${String(err)}`);
@@ -1257,6 +1305,19 @@ export function BrowserProfilesView({
                       title={profile.homepage}
                     >
                       {profile.homepage.replace(/^https?:\/\//, "")}
+                    </dd>
+                  </div>
+                  <div className="col-span-2 flex items-center justify-between gap-2">
+                    <dt className="text-[#7c8495]">地理位置</dt>
+                    <dd className="mono-num truncate font-medium text-[#111827]">
+                      {profile.fingerprint.geolocationMode === "block"
+                        ? "严格禁止位置权限"
+                        : profile.fingerprint.geolocationMode === "manual"
+                          ? typeof profile.fingerprint.latitude === "number" &&
+                            typeof profile.fingerprint.longitude === "number"
+                            ? `固定坐标 ${profile.fingerprint.latitude.toFixed(4)}, ${profile.fingerprint.longitude.toFixed(4)}`
+                            : "固定坐标 (未填 -> 禁止)"
+                          : "自动跟随节点 (CDP 接管)"}
                     </dd>
                   </div>
 
@@ -1788,6 +1849,137 @@ export function BrowserProfilesView({
                   )}
                 </div>
               </div>
+            </div>
+
+            {/* Geolocation Anti-Leak & Node Auto-Follow Strategy */}
+            <div className="space-y-2 rounded-xl border border-[#eaecef] bg-[#f8f9fb] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[0.72rem] font-semibold text-[#525866]">
+                  地理位置防泄漏策略（防 Windows Wi-Fi 定位泄露）
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-1.5 rounded-lg border border-[#dce0e6] bg-[#f1f3f5] p-1">
+                {(
+                  [
+                    { value: "auto_follow_node", label: "自动跟随节点 (推荐)" },
+                    { value: "block", label: "禁止位置权限" },
+                    { value: "manual", label: "手动固定坐标" },
+                  ] as const
+                ).map((opt) => {
+                  const curGeoMode: BrowserGeolocationMode =
+                    form.fingerprint.geolocationMode ?? "auto_follow_node";
+                  const active = curGeoMode === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() =>
+                        setForm((prev) => ({
+                          ...prev,
+                          fingerprint: {
+                            ...prev.fingerprint,
+                            geolocationMode: opt.value,
+                          },
+                        }))
+                      }
+                      className={`rounded-md px-2 py-1 text-[0.71rem] font-medium transition-colors cursor-pointer ${
+                        active
+                          ? "bg-white text-[#111827] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+                          : "text-[#525866] hover:text-[#111827]"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[0.68rem] text-[#7c8495]">
+                {(form.fingerprint.geolocationMode ?? "auto_follow_node") === "block"
+                  ? "硬写入 Preferences 禁用所有站点位置权限，不会弹窗，也不会调用系统定位。"
+                  : (form.fingerprint.geolocationMode ?? "auto_follow_node") === "manual"
+                    ? "启动时通过本地 CDP 持续向所有标签页注入下方固定经纬度（不依赖 DevTools，无需开 F12）。"
+                    : "启动时自动探测出口节点经纬度并由本地 CDP 接管全部页面定位（未获取到坐标时自动降级为硬禁止）。"}
+              </p>
+              {(form.fingerprint.geolocationMode ?? "auto_follow_node") === "manual" && (
+                <div className="space-y-2 pt-1">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <label
+                        htmlFor={fid("fpLat")}
+                        className="block text-[0.69rem] text-[#525866]"
+                      >
+                        纬度 (Latitude)
+                      </label>
+                      <Input
+                        id={fid("fpLat")}
+                        type="number"
+                        step="0.0001"
+                        className="mono-num bg-white"
+                        placeholder="1.3521"
+                        value={form.fingerprint.latitude ?? ""}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setForm((prev) => ({
+                            ...prev,
+                            fingerprint: {
+                              ...prev.fingerprint,
+                              latitude: raw === "" ? undefined : Number(raw),
+                            },
+                          }));
+                        }}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label
+                        htmlFor={fid("fpLon")}
+                        className="block text-[0.69rem] text-[#525866]"
+                      >
+                        经度 (Longitude)
+                      </label>
+                      <Input
+                        id={fid("fpLon")}
+                        type="number"
+                        step="0.0001"
+                        className="mono-num bg-white"
+                        placeholder="103.8198"
+                        value={form.fingerprint.longitude ?? ""}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setForm((prev) => ({
+                            ...prev,
+                            fingerprint: {
+                              ...prev.fingerprint,
+                              longitude: raw === "" ? undefined : Number(raw),
+                            },
+                          }));
+                        }}
+                      />
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[0.67rem] text-[#7c8495]">常用城市坐标:</span>
+                    {GEO_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({
+                            ...prev,
+                            fingerprint: {
+                              ...prev.fingerprint,
+                              latitude: preset.lat,
+                              longitude: preset.lon,
+                            },
+                          }))
+                        }
+                        className="mono-num rounded-md border border-[#dce0e6] bg-white px-2 py-0.5 text-[0.67rem] text-[#525866] hover:border-[#6d5bd0] hover:text-[#5b48c4] cursor-pointer"
+                      >
+                        {preset.label} {preset.lat},{preset.lon}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Full Isolated Fingerprint Parameters */}

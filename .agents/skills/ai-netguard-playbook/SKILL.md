@@ -2,14 +2,16 @@
 name: ai-netguard-playbook
 description: >-
   Architecture, anti-leak security model, Windows WFP kernel rules, Claude Desktop
-  PAC/hCaptcha workarounds, and UI/security audit runbook for AI NetGuard. Activate
-  when modifying proxy routing, WFP firewall rules, browser/Claude Desktop launchers,
-  fingerprint alignment, or auditing for network leaks and security vulnerabilities.
+  PAC/hCaptcha workarounds, multi-exit fingerprint-chromium profiles, default-browser
+  URL router, DPAPI account vault, and UI/security audit runbook for AI NetGuard.
+  Activate when modifying proxy routing, WFP firewall rules, browser/Claude Desktop
+  launchers, fingerprint alignment, URL routing, or auditing for network leaks and
+  security vulnerabilities.
 ---
 
 # AI NetGuard Development & Zero-Leak Protection Playbook
 
-This skill documents the core engineering architecture, security invariants, and operational lessons learned while building **AI NetGuard** (`e:\net_manager`).
+This skill documents the core engineering architecture, security invariants, and operational lessons learned while building **AI NetGuard** (`net_manager`).
 
 ---
 
@@ -85,7 +87,20 @@ Located in `guard-helper/src/wfp.rs` and `guard-helper/src/main.rs`:
 
 ---
 
-## 5. Security & UI Verification Checklist
+## 5. Multi-Exit Fingerprint Browsers, URL Router & Repo Separation (`v0.1.4`–`v0.1.12`)
+
+- **Multi-Exit `fingerprint-chromium` Profiles (`launcher.rs`, `BrowserProfilesView.tsx`, `browser_cookies.rs`)**:
+  - Supports portable `fingerprint-chromium` alongside `Ungoogled-Chromium` with persistent per-profile `--user-data-dir`, deterministic `--fingerprint` seeds, configurable `--lang`, Chrome-style new-tab behavior with Google omnibox search (`chrome_settings_overrides.search_provider`), per-profile geolocation anti-leak policies (`auto_follow_node` / `block` / `manual`) enforced via continuous CDP `Emulation.setGeolocationOverride` re-assertion plus a `document_start` MV3 `geo_guard` extension (fail-closed to `geolocation = 2`), OAuth loopback handling, and an AdsPower-style per-profile cookie editor (`browser_cookies.rs`).
+- **Windows Default-Browser URL Router (`url_router.rs`, `UrlRouterView.tsx`, `UrlPickerWindow.tsx`)**:
+  - Registers AI NetGuard as a Windows HTTP/HTTPS browser handler so routine domestic links can route to Edge while sensitive domains (e.g., `accounts.google.com`) intercept into the picker or designated fingerprint browser profile.
+- **DPAPI Account Vault & PEB Audit (`accounts.rs`, `app_env.rs`, `AccountsView.tsx`, `AppsEnvView.tsx`)**:
+  - Stores account metadata & 2FA secrets encrypted via Windows DPAPI, supports customizable launch environments, fixed-column drag-and-drop ordering, and audits child-process PEB proxy variables (`--launch-app`).
+- **Companion Repo Separation (`cockpit-tools-netguard`)**:
+  - Antigravity account switching and per-account Fail-Closed quota/OAuth checks live in `cockpit-tools-netguard` (`feat/netguard-env`), not in AI NetGuard (legacy Antigravity launch was removed in `v0.1.10`).
+
+---
+
+## 6. Security & UI Verification Checklist
 
 Whenever modifying backend or frontend code, run the full verification suite:
 
@@ -98,6 +113,6 @@ Whenever modifying backend or frontend code, run the full verification suite:
    - `$env:PATH = "$env:USERPROFILE\.cargo\bin;" + $env:PATH; cargo test --workspace`
    - Verifies URI/SPKI-pin parsing, real `sing-box check` (`ai_selector` default-block + `interrupt_exist_connections` + `in_probe` + Hysteria2 pinning), WFP zero-permit empty-port planning, ZIP path-traversal & symlink rejection, fail-closed country checks, PAC server, MV3 extension, and PowerShell escaping.
 3. **Headless DOM Overlap & Clipping Audit**:
-   - Start `npx vite preview --port 4179 --host 127.0.0.1` and run a headless Edge/Chromium CDP bounding-box audit across all 5 tabs at both `1160x780` (default) and `960x660` (minimum window size) to confirm `issues = 0`.
+   - Start `npx vite preview --port 4179 --host 127.0.0.1` and run a headless Edge/Chromium CDP bounding-box audit across all tabs at both `1160x780` (default) and `960x660` (minimum window size) to confirm `issues = 0`.
 4. **Release Packaging**:
    - Stop any running `ai-netguard.exe` / `sing-box.exe` instances, then run `& ".\scripts\build-all.ps1"`.

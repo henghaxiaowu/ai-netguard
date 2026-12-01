@@ -169,6 +169,15 @@ pub enum BrowserFingerprintMode {
     IsolatedFingerprint,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserGeolocationMode {
+    #[default]
+    AutoFollowNode,
+    Block,
+    Manual,
+}
+
 fn default_screen_width() -> u32 {
     1920
 }
@@ -222,6 +231,12 @@ pub struct BrowserFingerprintConfig {
     pub user_agent: Option<String>,
     #[serde(default = "default_noise_seed")]
     pub noise_seed: String,
+    #[serde(default)]
+    pub geolocation_mode: BrowserGeolocationMode,
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    #[serde(default)]
+    pub longitude: Option<f64>,
 }
 
 impl Default for BrowserFingerprintConfig {
@@ -238,6 +253,9 @@ impl Default for BrowserFingerprintConfig {
             webgl_renderer: default_webgl_renderer(),
             user_agent: None,
             noise_seed: default_noise_seed(),
+            geolocation_mode: BrowserGeolocationMode::default(),
+            latitude: None,
+            longitude: None,
         }
     }
 }

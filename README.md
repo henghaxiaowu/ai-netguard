@@ -22,7 +22,7 @@ https://github.com/user-attachments/assets/cf2bd7ea-e3fa-4140-a59b-066bf845f924
 
 - **WFP 内核级硬锁**：提权守护进程 `netguard-guard` 在驱动层封死受保护进程直连、QUIC (UDP 443)、WebRTC STUN 与公网明文 DNS，支持 **Fail-Closed 紧急熔断** 与 **Claude Desktop 持久化离线硬锁**。
 - **不改系统代理，共存不冲突（支持单节点覆盖 + Clash Meta 识别）**：通过 **Physical Bypass** 绑定真实物理网卡（自动过滤 `Meta` / `Meta Tunnel` / `utun` 等虚拟 TUN 网卡）并注入多目标 `/32` 旁路路由，支持针对单个节点覆盖出站模式（例如「首尔 VPS」强制直连绕过 Clash 全局/TUN，「备用住宅节点」按需直连或上游串联）。
-- **多出口独立指纹浏览器并发多开（内置 Fingerprint-Chromium 150 + 商店扩展支持）**：默认接入开源 **`Fingerprint-Chromium 150`** C++ 原生底层指纹内核（SHA-256 严格校验），保持 **简体中文菜单 UI**（`--lang=zh-CN`）并按出口 IP 自动匹配 `--accept-lang` / `--timezone`；预置经 SHA-256 校验解包的 **`chromium-web-store`** 扩展实现 Chrome 商店一键安装；在同一 `sing-box` 内核中为备用节点分配独立回环 SOCKS5 端口（`17901+`）或直接一键选用 **Clash Verge 多端口 Listener（`:10808` / `:10809` / `:7897`）**，WFP 仅放行内置浏览器二进制（绝不开放给 `claude.exe` 与 CLI 沙盒）；支持 **`clean_align` 纯净对齐**（禁用硬件随机噪声 + Chrome 品牌对齐，对 Claude / hCaptcha 最稳）与 **`isolated_fingerprint` 完整独立指纹**（C++ 原生硬件、字体、Canvas、Audio 与 ClientRects 固定种子防关联）。
+- **多出口独立指纹浏览器并发多开（内置 Fingerprint-Chromium 150 + 商店扩展支持 + 节点位置跟随防漏）**：默认接入开源 **`Fingerprint-Chromium 150`** C++ 原生底层指纹内核（SHA-256 严格校验），保持 **简体中文菜单 UI**（`--lang=zh-CN`）并按出口 IP 自动匹配 `--accept-lang` / `--timezone`；内置 **地理位置防泄漏策略**（支持 `自动跟随节点` / `禁止位置权限` / `手动固定坐标`，通过本地 CDP 实时重注入 + `document_start` JS 兜底拦截，彻底杜绝 Windows Wi-Fi 真实位置泄露，失败自动 Fail-Closed 硬禁止）与 **地址栏默认绑定 Google 搜索**（`chrome_settings_overrides.search_provider`）；预置经 SHA-256 校验解包的 **`chromium-web-store`** 扩展实现 Chrome 商店一键安装；在同一 `sing-box` 内核中为备用节点分配独立回环 SOCKS5 端口（`17901+`）或直接一键选用 **Clash Verge 多端口 Listener（`:10808` / `:10809` / `:7897`）**，WFP 仅放行内置浏览器二进制（绝不开放给 `claude.exe` 与 CLI 沙盒）；支持 **`clean_align` 纯净对齐**（禁用硬件随机噪声 + Chrome 品牌对齐，对 Claude / hCaptcha 最稳）与 **`isolated_fingerprint` 完整独立指纹**（C++ 原生硬件、字体、Canvas、Audio 与 ClientRects 固定种子防关联）。
 - **AI 应用启动环境管家（PEB 扫描 & 外部托管巡检）**：内置 `Claude Desktop` / `Antigravity` / `ChatGPT` / `Cockpit Tools` 及自定义 `.exe` 管理，实时读取活跃进程内存 (PEB) 代理变量与端口活体：
   - 新增 **`外部托管 · 仅巡检`（`external_managed`）** 模式：默认托管于外部账号管理器（如 `Cockpit Tools`）的 `Antigravity` 只做只读巡检而不接管重启/WFP/快捷方式，自动匹配并标注 `Clash Verge` Listener 名称，精准告警死代理端口、误挂 `:17890` 或系统代理关闭下的裸直连风险。
   - 支持 **`指定代理 / Clash 端口`**（`custom_proxy`，内嵌一键点选本机 `Clash Verge` 混合/独立 Listener 端口，升级时按 `Cockpit Tools` 配置自动迁移）、**`跟随系统网络（无环境变量）`**（`system_proxy`）与全自动一次迁移。
@@ -60,7 +60,7 @@ https://github.com/user-attachments/assets/cf2bd7ea-e3fa-4140-a59b-066bf845f924
 
 ## 🚀 3 步快速上手
 
-1. **下载安装**：从 [Releases](https://github.com/henghaxiaowu/ai-netguard/releases/latest) 下载 `AI.NetGuard_0.1.11_x64-setup.exe` 安装（升级前先彻底退出托盘中的旧进程）。
+1. **下载安装**：从 [Releases](https://github.com/henghaxiaowu/ai-netguard/releases/latest) 下载 `AI.NetGuard_0.1.12_x64-setup.exe` 安装（升级前先彻底退出托盘中的旧进程）。
 2. **配置节点**：进入 **「出口与共存路由」**，粘贴 `vless://`、`hy2://`、`ss://`、`trojan://` 或 `socks5://` 链接（或用内置向导生成独享 VPS 一键脚本），填好预期国家与时区语言，按需设置单节点出站覆盖并保存。
 3. **启动使用**：回到 **「总览与安全启动」** 点击 **「启动安全网关」**（首次需 UAC 提权），随后可打开默认 **防泄漏浏览器**、**Claude Desktop**、**Claude Code 终端**，或在 **「指纹浏览器」** 中按不同节点与独立指纹并发多开浏览器窗口。
 
