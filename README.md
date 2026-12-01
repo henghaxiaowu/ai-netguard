@@ -10,7 +10,7 @@ Tauri 2 · Rust · React 18 · sing-box · Windows Filtering Platform (WFP)
 [![License: MIT](https://img.shields.io/badge/License-MIT-16a34a.svg?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0f172a.svg?style=flat-square)](#源码构建)
 
-[下载安装包](https://github.com/henghaxiaowu/ai-netguard/releases/latest) · [Agent 一键配置](#-agent-一键配置) · [快速上手](#-3-步快速上手) · [架构与端口](#-架构与端口速览) · [架构与审计文档](docs/SECURITY_AND_DEVELOPMENT_GUIDE.md)
+[下载安装包](https://github.com/henghaxiaowu/ai-netguard/releases/latest) · [Agent 一键配置](#-agent-一键配置) · [快速上手](#-3-步快速上手) · [架构与端口](#-架构与端口速览) · [魔改版 Cockpit Tools](docs/COCKPIT_NETGUARD_GUIDE.md) · [架构与审计文档](docs/SECURITY_AND_DEVELOPMENT_GUIDE.md)
 
 </div>
 
@@ -79,6 +79,19 @@ https://github.com/user-attachments/assets/cf2bd7ea-e3fa-4140-a59b-066bf845f924
    ├─ 127.0.0.1:17901+  多出口指纹浏览器并发混合代理入站 (HTTP / SOCKS5 -> 独立节点直达)
    └─ 127.0.0.1:17898   Claude Desktop 本地 PAC 服务 (/proxy.pac)
 ```
+
+---
+
+## 🧩 配套工具：Cockpit Tools NetGuard 魔改版
+
+基于上游开源项目 [`jlcodes99/cockpit-tools`](https://github.com/jlcodes99/cockpit-tools) `v1.4.2` 二次定制，专门承接 **Antigravity 多账号切换、账号级代理隔离与 Fail-Closed 防泄漏**：
+
+- **下载地址**：[Cockpit Tools NetGuard 魔改版 v1.4.2 Release](https://github.com/henghaxiaowu/ai-netguard/releases/tag/cockpit-v1.4.2-netguard)（`Cockpit-Tools-NetGuard_1.4.2_x64-setup.exe`，SHA-256 见发布页与使用指南）
+- **核心能力**：
+  - 每个 Antigravity 账号独立绑定 **Clash Verge 多端口 Listener**（禁回退共享 `7897`）或 **自定义本地代理**，支持期望国家码 / 固定 IP 探测校验；
+  - 严格 **Fail-Closed 隔离**：OAuth、Refresh、额度查询与唤醒全部显式走账号绑定代理（严禁直连或系统代理回退），多账号批量查额度不串 IP；
+  - **AI NetGuard 联动**：OAuth 授权优先复用运行中的 AI NetGuard 指纹浏览器或转交链接分流器；切号保留项目窗口、清理旧 `language_server` 并内置 Windows PEB 进程环境审计。
+- **使用说明**：详见 [Cockpit Tools NetGuard 魔改版使用指南](docs/COCKPIT_NETGUARD_GUIDE.md)。
 
 ---
 
