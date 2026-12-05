@@ -80,7 +80,7 @@ Located in `guard-helper/src/wfp.rs` and `guard-helper/src/main.rs`:
 ## 4. Safe Browser (`Ungoogled-Chromium`) & Fingerprint Alignment
 
 - Launched via `launch_browser_url` with isolated `--user-data-dir=%LOCALAPPDATA%\AI-NetGuard\browser-profile`, `--proxy-server=socks5://127.0.0.1:17891`, `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`, `--webrtc-ip-handling-policy=disable_non_proxied_udp`, and `--disable-quic`.
-- `ensure_fingerprint_extension` generates an MV3 extension (`world: "MAIN"`, `run_at: "document_start"`, `all_frames: true`, `match_about_blank: true`) that aligns:
+- Legacy `align.js` (`ensure_fingerprint_extension`) and `geo_guard` MV3 extensions (`world: "MAIN"`, `run_at: "document_start"`, `all_frames: true`) restrict `matches` to `["http://*/*", "https://*/*"]` with **NO** `match_about_blank` (avoiding Google Payments `window.open('about:blank')` handshake stalls):
   - `Intl.DateTimeFormat` and `resolvedOptions().timeZone` -> node's `timezone` (e.g. `Asia/Seoul`)
   - `Date.prototype.getTimezoneOffset` -> dynamic offset computed via `shortOffset` (e.g. `-540` for `Asia/Seoul`)
   - `navigator.language` & `navigator.languages` -> node's `locale` (e.g. `["ko-KR", "ko", "en-US", "en"]`)
@@ -90,7 +90,12 @@ Located in `guard-helper/src/wfp.rs` and `guard-helper/src/main.rs`:
 ## 5. Multi-Exit Fingerprint Browsers, URL Router & Repo Separation (`v0.1.4`–`v0.1.12`)
 
 - **Multi-Exit `fingerprint-chromium` Profiles (`launcher.rs`, `BrowserProfilesView.tsx`, `browser_cookies.rs`)**:
-  - Supports portable `fingerprint-chromium` alongside `Ungoogled-Chromium` with persistent per-profile `--user-data-dir`, deterministic `--fingerprint` seeds, configurable `--lang`, Chrome-style new-tab behavior with Google omnibox search (`chrome_settings_overrides.search_provider`), per-profile geolocation anti-leak policies (`auto_follow_node` / `block` / `manual`) enforced via continuous CDP `Emulation.setGeolocationOverride` re-assertion plus a `document_start` MV3 `geo_guard` extension (fail-closed to `geolocation = 2`), OAuth loopback handling, and an AdsPower-style per-profile cookie editor (`browser_cookies.rs`).
+  - Supports portable `fingerprint-chromium` alongside `Ungoogled-Chromium` with persistent per-profile `--user-data-dir` and deterministic `--fingerprint` seeds.
+  - Browser `--lang` defaults to `follow_locale` (configurable to `force_zh_cn`), and `IsolatedFingerprint` on Chromium 150 enables `--disable-spoofing=font,canvas` + native `--fingerprint-memory` / `--fingerprint-screen-*` / `--fingerprint-device-scale-factor`.
+  - `chrome-newtab` extension (zero permissions / zero `content_scripts`) provides the offline Google-style New Tab page (`chrome_url_overrides.newtab` -> `newtab.html`) + Google omnibox search (`chrome_settings_overrides.search_provider`); `spawn_cdp_geolocation_keeper` (`Target.setDiscoverTargets`) and `geo_guard` strictly skip `chrome-extension://` targets to prevent cross-process navigation hangs.
+  - Per-profile geolocation anti-leak policies (`auto_follow_node` / `block` / `manual`) use event-driven CDP `Target.setDiscoverTargets` (only attaching `http(s)://` `page` targets once on commit, no recursive attach or 1.5s polling) + `geo_guard` MV3 fallback (fail-closed to `geolocation = 2`), alongside OAuth loopback handling and an AdsPower-style per-profile cookie editor (`browser_cookies.rs`).
+- **Gateway Monitor Resilience & Diagnostics (`spawn_monitor_loop`)**:
+  - Uses 2-tick NIC debounce and 1-retry (`250ms`) on transient `WfpStatus` IPC errors (while preserving 0-tolerance on real `!wfp_active` and IP/country mismatch), plus rolling `%LOCALAPPDATA%\AI-NetGuard\runtime.log` (`512KB` cap).
 - **Windows Default-Browser URL Router (`url_router.rs`, `UrlRouterView.tsx`, `UrlPickerWindow.tsx`)**:
   - Registers AI NetGuard as a Windows HTTP/HTTPS browser handler so routine domestic links can route to Edge while sensitive domains (e.g., `accounts.google.com`) intercept into the picker or designated fingerprint browser profile.
 - **DPAPI Account Vault & PEB Audit (`accounts.rs`, `app_env.rs`, `AccountsView.tsx`, `AppsEnvView.tsx`)**:

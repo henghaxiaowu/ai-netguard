@@ -90,7 +90,10 @@ impl AppState {
         let mut cfg = load_config();
         ensure_default_browser_profile(&mut cfg);
         let browser_port = cfg.browser_port;
-        let logs = Arc::new(LogBuffer::new());
+        let logs = Arc::new(LogBuffer::new_with_file(
+            models::app_data_dir().join("runtime.log"),
+            512 * 1024,
+        ));
         let accounts = match load_accounts() {
             Ok(list) => list,
             Err(err) => {
@@ -2047,7 +2050,8 @@ async fn launch_account_browser(
 
         record_oauth_callback_port_for_url(&mut inner, &target_url);
 
-        if inner.config.wfp_lock_enabled && inner.guard.is_connected() {
+        if inner.config.wfp_lock_enabled {
+            inner.guard.ensure_started()?;
             let targets = AppState::build_wfp_targets(&inner);
             inner
                 .guard
@@ -2953,23 +2957,52 @@ fn check_node_expectation(node: &NodeProfile, exit: &ExitIpInfo) -> Option<Strin
     None
 }
 
+fn advance_nic_debounce(
+    active_nic: Option<&str>,
+    observed_nic: &str,
+    pending_nic: &mut Option<String>,
+    pending_ticks: &mut u8,
+) -> bool {
+    if active_nic == Some(observed_nic) {
+        *pending_nic = None;
+        *pending_ticks = 0;
+        return false;
+    }
+    if pending_nic.as_deref() == Some(observed_nic) {
+        *pending_ticks = pending_ticks.saturating_add(1);
+        if *pending_ticks >= 2 {
+            *pending_nic = None;
+            *pending_ticks = 0;
+            return true;
+        }
+        false
+    } else {
+        *pending_nic = Some(observed_nic.to_string());
+        *pending_ticks = 1;
+        false
+    }
+}
+
 fn spawn_monitor_loop(app: AppHandle, state: Arc<AppState>) {
     tauri::async_runtime::spawn(async move {
         let mut fail_streak = 0u8;
         let mut probe_tick = 0u64;
         let mut last_full_geo_at: Option<Instant> = None;
+        let mut pending_nic_name: Option<String> = None;
+        let mut pending_nic_ticks = 0u8;
         loop {
             tokio::time::sleep(Duration::from_secs(4)).await;
             let live_nic = detect_physical_nic();
             let (
-                running,
-                starting,
-                probe_port,
-                api_secret,
-                cfg,
-                manual_locked,
-                wfp_guard_lost,
-                was_blocked_now,
+                mut running,
+                mut starting,
+                mut probe_port,
+                mut api_secret,
+                mut cfg,
+                mut manual_locked,
+                mut wfp_guard_lost_reason,
+                need_wfp_ipc_retry,
+                mut was_blocked_now,
                 has_cached_geo,
             ) = {
                 let mut inner = state.inner.lock().unwrap();
@@ -2981,7 +3014,8 @@ fn spawn_monitor_loop(app: AppHandle, state: Arc<AppState>) {
                         String::new(),
                         inner.config.clone(),
                         false,
-                        false,
+                        None,
+                        None,
                         false,
                         false,
                     )
@@ -2994,19 +3028,33 @@ fn spawn_monitor_loop(app: AppHandle, state: Arc<AppState>) {
                                 inner.active_nic_name.as_deref() != Some(cur_nic.name.as_str());
                             let gw_changed = inner.active_gateway_ip.as_deref()
                                 != Some(cur_nic.gateway_ip.as_str());
-                            if nic_changed || gw_changed {
-                                let cfg_clone = inner.config.clone();
-                                if inner.guard.is_connected() {
-                                    let bypass_ips = collect_physical_bypass_target_ips(&cfg_clone);
-                                    if !bypass_ips.is_empty() {
-                                        let _ = inner.guard.call(GuardRequest::SetBypassRoutes {
-                                            target_ips: bypass_ips,
-                                            gateway_ip: cur_nic.gateway_ip.clone(),
-                                            interface_index: cur_nic.if_index,
-                                        });
+                            if nic_changed {
+                                let confirmed = advance_nic_debounce(
+                                    inner.active_nic_name.as_deref(),
+                                    cur_nic.name.as_str(),
+                                    &mut pending_nic_name,
+                                    &mut pending_nic_ticks,
+                                );
+                                if !confirmed {
+                                    state.logs.push(format!(
+                                        "[自适应] 检测到物理网卡切换候选 ({} -> {})，下一轮确认",
+                                        inner.active_nic_name.as_deref().unwrap_or("无"),
+                                        cur_nic.name
+                                    ));
+                                } else {
+                                    let cfg_clone = inner.config.clone();
+                                    if inner.guard.is_connected() {
+                                        let bypass_ips =
+                                            collect_physical_bypass_target_ips(&cfg_clone);
+                                        if !bypass_ips.is_empty() {
+                                            let _ =
+                                                inner.guard.call(GuardRequest::SetBypassRoutes {
+                                                    target_ips: bypass_ips,
+                                                    gateway_ip: cur_nic.gateway_ip.clone(),
+                                                    interface_index: cur_nic.if_index,
+                                                });
+                                        }
                                     }
-                                }
-                                if nic_changed {
                                     state.logs.push(format!(
                                         "[自适应] 检测到物理网卡切换 ({} -> {})，自动重启 sing-box 绑定新网卡",
                                         inner.active_nic_name.as_deref().unwrap_or("无"),
@@ -3014,7 +3062,11 @@ fn spawn_monitor_loop(app: AppHandle, state: Arc<AppState>) {
                                     ));
                                     if inner
                                         .singbox
-                                        .start(&cfg_clone, Some(cur_nic.name.as_str()), state.logs.clone())
+                                        .start(
+                                            &cfg_clone,
+                                            Some(cur_nic.name.as_str()),
+                                            state.logs.clone(),
+                                        )
                                         .is_ok()
                                     {
                                         inner.singbox.mark_kill_switch(
@@ -3031,14 +3083,44 @@ fn spawn_monitor_loop(app: AppHandle, state: Arc<AppState>) {
                                         inner.active_secondary_ports.clear();
                                         is_running = false;
                                     }
+                                    inner.active_nic_name = Some(cur_nic.name.clone());
+                                    inner.active_gateway_ip = Some(cur_nic.gateway_ip.clone());
                                 }
-                                inner.active_nic_name = Some(cur_nic.name.clone());
-                                inner.active_gateway_ip = Some(cur_nic.gateway_ip.clone());
+                            } else {
+                                let _ = advance_nic_debounce(
+                                    inner.active_nic_name.as_deref(),
+                                    cur_nic.name.as_str(),
+                                    &mut pending_nic_name,
+                                    &mut pending_nic_ticks,
+                                );
+                                if gw_changed {
+                                    let cfg_clone = inner.config.clone();
+                                    if inner.guard.is_connected() {
+                                        let bypass_ips =
+                                            collect_physical_bypass_target_ips(&cfg_clone);
+                                        if !bypass_ips.is_empty() {
+                                            let _ =
+                                                inner.guard.call(GuardRequest::SetBypassRoutes {
+                                                    target_ips: bypass_ips,
+                                                    gateway_ip: cur_nic.gateway_ip.clone(),
+                                                    interface_index: cur_nic.if_index,
+                                                });
+                                        }
+                                    }
+                                    inner.active_gateway_ip = Some(cur_nic.gateway_ip.clone());
+                                }
                             }
+                        } else {
+                            pending_nic_name = None;
+                            pending_nic_ticks = 0;
                         }
+                    } else {
+                        pending_nic_name = None;
+                        pending_nic_ticks = 0;
                     }
 
-                    let mut guard_lost = false;
+                    let mut guard_lost_reason: Option<String> = None;
+                    let mut wfp_retry_err: Option<String> = None;
                     if inner.guard.is_connected() {
                         match inner.guard.call(GuardRequest::WfpStatus) {
                             Ok(st) => {
@@ -3048,17 +3130,21 @@ fn spawn_monitor_loop(app: AppHandle, state: Arc<AppState>) {
                                     && !expected_targets.is_empty()
                                     && !st.wfp_active
                                 {
-                                    guard_lost = true;
+                                    guard_lost_reason = Some(
+                                        "WFP 内核规则已失效 (wfp_active=false)".to_string(),
+                                    );
                                 }
                             }
-                            Err(_) => {
+                            Err(first_err) => {
                                 if is_running && inner.config.wfp_lock_enabled {
-                                    guard_lost = true;
+                                    wfp_retry_err = Some(first_err);
                                 }
                             }
                         }
                     }
-                    if guard_lost && matches!(inner.config.kill_switch, KillSwitchMode::FailClosed) {
+                    if guard_lost_reason.is_some()
+                        && matches!(inner.config.kill_switch, KillSwitchMode::FailClosed)
+                    {
                         inner.singbox.stop();
                         inner.last_exit_ip = None;
                         inner.verified_geo_cache.clear();
@@ -3075,29 +3161,78 @@ fn spawn_monitor_loop(app: AppHandle, state: Arc<AppState>) {
                                     .is_some_and(has_country_code)
                         });
                     (
-                        is_running && !guard_lost,
+                        is_running && guard_lost_reason.is_none(),
                         false,
                         SingBoxManager::probe_port(&inner.config),
                         inner.singbox.api_secret(),
                         inner.config.clone(),
                         inner.manual_kill_switch,
-                        guard_lost,
+                        guard_lost_reason,
+                        wfp_retry_err,
                         inner.singbox.is_blocked(),
                         cached_geo_ok,
                     )
                 }
             };
 
+            if let Some(first_err) = need_wfp_ipc_retry {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                let mut inner = state.inner.lock().unwrap();
+                if inner.starting_gateway {
+                    starting = true;
+                } else {
+                    let still_running = inner.singbox.is_running();
+                    if still_running && inner.config.wfp_lock_enabled {
+                        match inner.guard.call(GuardRequest::WfpStatus) {
+                            Ok(st) => {
+                                let expected_targets = AppState::build_wfp_targets(&inner);
+                                if !expected_targets.is_empty() && !st.wfp_active {
+                                    wfp_guard_lost_reason = Some(
+                                        "Guard 重试返回 WFP 内核规则已失效 (wfp_active=false)"
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            Err(retry_err) => {
+                                wfp_guard_lost_reason = Some(format!(
+                                    "Guard IPC 状态查询重试仍失败 (首次: {first_err}; 重试: {retry_err})"
+                                ));
+                            }
+                        }
+                    }
+                    if wfp_guard_lost_reason.is_some()
+                        && matches!(inner.config.kill_switch, KillSwitchMode::FailClosed)
+                    {
+                        inner.singbox.stop();
+                        inner.last_exit_ip = None;
+                        inner.verified_geo_cache.clear();
+                        inner.active_secondary_ports.clear();
+                    }
+                    running = still_running && wfp_guard_lost_reason.is_none();
+                    probe_port = SingBoxManager::probe_port(&inner.config);
+                    api_secret = inner.singbox.api_secret();
+                    cfg = inner.config.clone();
+                    manual_locked = inner.manual_kill_switch;
+                    was_blocked_now = inner.singbox.is_blocked();
+                }
+            }
+
             if starting {
+                pending_nic_name = None;
+                pending_nic_ticks = 0;
                 continue;
             }
 
-            if wfp_guard_lost {
-                state.logs.push("[安全告警] 检测到 Guard 守护进程退出或 WFP 规则失效，已触发 Fail-Closed 停机保护");
+            if let Some(reason) = wfp_guard_lost_reason {
+                state.logs.push(format!(
+                    "[安全告警] 检测到 Guard 守护进程退出或 WFP 规则失效，已触发 Fail-Closed 停机保护: {reason}"
+                ));
                 let _ = app.emit("gateway-status-updated", state.snapshot_status());
                 fail_streak = 0;
                 probe_tick = 0;
                 last_full_geo_at = None;
+                pending_nic_name = None;
+                pending_nic_ticks = 0;
                 continue;
             }
 
@@ -3105,6 +3240,8 @@ fn spawn_monitor_loop(app: AppHandle, state: Arc<AppState>) {
                 fail_streak = 0;
                 probe_tick = 0;
                 last_full_geo_at = None;
+                pending_nic_name = None;
+                pending_nic_ticks = 0;
                 let _ = app.emit("gateway-status-updated", state.snapshot_status());
                 continue;
             }
@@ -3201,6 +3338,9 @@ fn spawn_monitor_loop(app: AppHandle, state: Arc<AppState>) {
                 }
                 Err(e) => {
                     fail_streak = fail_streak.saturating_add(1);
+                    if fail_streak == 1 {
+                        state.logs.push(format!("[探针抖动 1/2] 出口探测短暂失败（暂不熔断）: {e}"));
+                    }
                     let was_blocked = state.inner.lock().unwrap().singbox.is_blocked();
                     // Require 2 consecutive probe failures before killing active Claude streams
                     // on transient WiFi roaming blips, while IP/country mismatch remains 0-tolerance.
@@ -3750,5 +3890,74 @@ mod tests {
         assert!(normalize_loopback_proxy_url_for_probe("file://127.0.0.1:8080").is_err());
         assert!(normalize_loopback_proxy_url_for_probe("http://user:pass@127.0.0.1:7897").is_err());
         assert!(normalize_loopback_proxy_url_for_probe("http://127.0.0.1:7897/admin").is_err());
+    }
+
+    #[test]
+    fn advance_nic_debounce_requires_two_consecutive_ticks_and_resets_on_blip_or_flap() {
+        let mut pending: Option<String> = None;
+        let mut ticks = 0u8;
+
+        // 1-tick blip does not trigger restart and resets when returning to active NIC
+        assert!(!advance_nic_debounce(
+            Some("Wi-Fi"),
+            "Ethernet",
+            &mut pending,
+            &mut ticks
+        ));
+        assert_eq!(pending.as_deref(), Some("Ethernet"));
+        assert_eq!(ticks, 1);
+
+        assert!(!advance_nic_debounce(
+            Some("Wi-Fi"),
+            "Wi-Fi",
+            &mut pending,
+            &mut ticks
+        ));
+        assert_eq!(pending, None);
+        assert_eq!(ticks, 0);
+
+        // 2 consecutive ticks with same new NIC triggers restart and resets state
+        assert!(!advance_nic_debounce(
+            Some("Wi-Fi"),
+            "Ethernet",
+            &mut pending,
+            &mut ticks
+        ));
+        assert!(advance_nic_debounce(
+            Some("Wi-Fi"),
+            "Ethernet",
+            &mut pending,
+            &mut ticks
+        ));
+        assert_eq!(pending, None);
+        assert_eq!(ticks, 0);
+
+        // Flapping A -> B -> C resets streak to 1 for C, then 2nd C triggers
+        assert!(!advance_nic_debounce(
+            Some("A"),
+            "B",
+            &mut pending,
+            &mut ticks
+        ));
+        assert_eq!(pending.as_deref(), Some("B"));
+        assert_eq!(ticks, 1);
+
+        assert!(!advance_nic_debounce(
+            Some("A"),
+            "C",
+            &mut pending,
+            &mut ticks
+        ));
+        assert_eq!(pending.as_deref(), Some("C"));
+        assert_eq!(ticks, 1);
+
+        assert!(advance_nic_debounce(
+            Some("A"),
+            "C",
+            &mut pending,
+            &mut ticks
+        ));
+        assert_eq!(pending, None);
+        assert_eq!(ticks, 0);
     }
 }

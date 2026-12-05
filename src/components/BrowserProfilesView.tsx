@@ -31,6 +31,7 @@ import type {
   BrowserFingerprintMode,
   BrowserGeolocationMode,
   BrowserProfile,
+  BrowserUiLanguageMode,
   ClashVergeNodesSnapshot,
   DownloadProgress,
   ExitIpInfo,
@@ -216,6 +217,7 @@ function generateConsistentFingerprint(
     userAgent: undefined,
     noiseSeed: `ng-${randomHexSeed(6)}`,
     geolocationMode: "auto_follow_node",
+    uiLanguageMode: "follow_locale",
   };
 }
 
@@ -601,6 +603,7 @@ export function BrowserProfilesView({
           "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)",
         noiseSeed: form.fingerprint.noiseSeed.trim() || `ng-${randomHexSeed(6)}`,
         geolocationMode: geoMode,
+        uiLanguageMode: form.fingerprint.uiLanguageMode ?? "follow_locale",
         latitude: cleanLat,
         longitude: cleanLon,
       },
@@ -1317,7 +1320,7 @@ export function BrowserProfilesView({
                             typeof profile.fingerprint.longitude === "number"
                             ? `固定坐标 ${profile.fingerprint.latitude.toFixed(4)}, ${profile.fingerprint.longitude.toFixed(4)}`
                             : "固定坐标 (未填 -> 禁止)"
-                          : "自动跟随节点 (CDP 接管)"}
+                          : "自动跟随节点 (轻量 CDP)"}
                     </dd>
                   </div>
 
@@ -1347,10 +1350,14 @@ export function BrowserProfilesView({
                     </>
                   ) : (
                     <div className="col-span-2 flex items-center gap-1.5 text-[0.69rem] text-[#525866]">
-                      <ShieldCheck className="h-3.5 w-3.5 text-[#16a34a]" aria-hidden="true" />
-                      {status?.fpBrowserInstalled
-                        ? "中文界面 · C++ 原生时区/语言与 Chrome 品牌对齐（无硬件噪声，Claude / hCaptcha 最稳）"
-                        : "中文界面 · 仅对齐时区与语言，保留真实 Chromium 原生硬件信号以防 hCaptcha 拒绝"}
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[#16a34a]" aria-hidden="true" />
+                      <span>
+                        {`${profile.fingerprint.uiLanguageMode === "force_zh_cn" ? "强制中文界面" : "菜单跟随语言"} · ${
+                          status?.fpBrowserInstalled
+                            ? "C++ 原生时区/语言与 Chrome 品牌对齐（无硬件噪声，Claude / hCaptcha 最稳）"
+                            : "仅对齐时区与语言，保留真实 Chromium 原生硬件信号以防 hCaptcha 拒绝"
+                        }`}
+                      </span>
                     </div>
                   )}
                 </dl>
@@ -1739,7 +1746,7 @@ export function BrowserProfilesView({
                     完整独立指纹 (防关联多开)
                   </div>
                   <p className="text-[0.68rem] text-[#7c8495]">
-                    启用固定 C++ 底层硬件、Canvas/Audio/字体/GPU 指纹种子，多账号彻底隔离。
+                    启用固定 C++ 硬件/屏幕/内存与 Audio/ClientRects/GPU 种子隔离（Chromium 150 自动开启字体与 Canvas 防崩保护）。
                   </p>
                 </label>
               </div>
@@ -1749,7 +1756,7 @@ export function BrowserProfilesView({
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-[0.72rem] font-medium text-[#525866]">
-                  时区与语言对齐（界面保持中文，网页头与 JS 与代理出口一致）
+                  时区与语言对齐（网页头与 JS 与代理出口一致，菜单语言默认对齐防乱码）
                 </span>
                 <Button
                   type="button"
@@ -1849,6 +1856,48 @@ export function BrowserProfilesView({
                   )}
                 </div>
               </div>
+              <div className="space-y-1.5 pt-1">
+                <span className="block text-[0.72rem] font-medium text-[#525866]">
+                  浏览器菜单语言 (--lang)
+                </span>
+                <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-[#dce0e6] bg-[#f1f3f5] p-1">
+                  {(
+                    [
+                      { value: "follow_locale", label: "跟随环境语言 (推荐)" },
+                      { value: "force_zh_cn", label: "强制中文菜单 (zh-CN)" },
+                    ] as const
+                  ).map((opt) => {
+                    const curUiLangMode: BrowserUiLanguageMode =
+                      form.fingerprint.uiLanguageMode ?? "follow_locale";
+                    const active = curUiLangMode === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() =>
+                          setForm((prev) => ({
+                            ...prev,
+                            fingerprint: {
+                              ...prev.fingerprint,
+                              uiLanguageMode: opt.value,
+                            },
+                          }))
+                        }
+                        className={`rounded-md px-2 py-1 text-[0.71rem] font-medium transition-colors cursor-pointer ${
+                          active
+                            ? "bg-white text-[#111827] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+                            : "text-[#525866] hover:text-[#111827]"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-[0.68rem] text-[#7c8495]">
+                  默认让 --lang 与 Accept-Language 一致，可避免 Google Payments 等页面字体回退异常变成方块；如需中文菜单可切换为强制中文。
+                </p>
+              </div>
             </div>
 
             {/* Geolocation Anti-Leak & Node Auto-Follow Strategy */}
@@ -1897,8 +1946,8 @@ export function BrowserProfilesView({
                 {(form.fingerprint.geolocationMode ?? "auto_follow_node") === "block"
                   ? "硬写入 Preferences 禁用所有站点位置权限，不会弹窗，也不会调用系统定位。"
                   : (form.fingerprint.geolocationMode ?? "auto_follow_node") === "manual"
-                    ? "启动时通过本地 CDP 持续向所有标签页注入下方固定经纬度（不依赖 DevTools，无需开 F12）。"
-                    : "启动时自动探测出口节点经纬度并由本地 CDP 接管全部页面定位（未获取到坐标时自动降级为硬禁止）。"}
+                    ? "启动时通过轻量事件驱动 CDP 仅对 http(s) 标签页注入下方固定经纬度，不打扰 about:blank 与新标签页（无需开 F12）。"
+                    : "启动时自动探测出口节点经纬度，并通过轻量事件驱动 CDP 仅对 http(s) 标签页注入定位，不打扰 about:blank 与新标签页（未获取到坐标时自动降级为硬禁止）。"}
               </p>
               {(form.fingerprint.geolocationMode ?? "auto_follow_node") === "manual" && (
                 <div className="space-y-2 pt-1">

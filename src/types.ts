@@ -60,9 +60,12 @@ export type BrowserFingerprintMode = "clean_align" | "isolated_fingerprint";
 
 export type BrowserGeolocationMode = "auto_follow_node" | "block" | "manual";
 
+export type BrowserUiLanguageMode = "follow_locale" | "force_zh_cn";
+
 export interface BrowserFingerprintConfig {
   timezone?: string | null;
   locale?: string | null;
+  uiLanguageMode?: BrowserUiLanguageMode;
   screenWidth: number;
   screenHeight: number;
   devicePixelRatio: number;

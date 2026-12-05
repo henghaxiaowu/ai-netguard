@@ -178,6 +178,14 @@ pub enum BrowserGeolocationMode {
     Manual,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserUiLanguageMode {
+    #[default]
+    FollowLocale,
+    ForceZhCn,
+}
+
 fn default_screen_width() -> u32 {
     1920
 }
@@ -234,6 +242,8 @@ pub struct BrowserFingerprintConfig {
     #[serde(default)]
     pub geolocation_mode: BrowserGeolocationMode,
     #[serde(default)]
+    pub ui_language_mode: BrowserUiLanguageMode,
+    #[serde(default)]
     pub latitude: Option<f64>,
     #[serde(default)]
     pub longitude: Option<f64>,
@@ -254,6 +264,7 @@ impl Default for BrowserFingerprintConfig {
             user_agent: None,
             noise_seed: default_noise_seed(),
             geolocation_mode: BrowserGeolocationMode::default(),
+            ui_language_mode: BrowserUiLanguageMode::default(),
             latitude: None,
             longitude: None,
         }
@@ -819,25 +830,82 @@ pub fn save_config_to_disk(cfg: &AppConfig) -> Result<(), String> {
     std::fs::write(path, json).map_err(|e| e.to_string())
 }
 
+struct FileLogSink {
+    path: PathBuf,
+    max_bytes: u64,
+}
+
+fn rotated_log_path(path: &std::path::Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".1");
+    PathBuf::from(os)
+}
+
+impl FileLogSink {
+    fn append_line(&mut self, line: &str) {
+        if self.max_bytes == 0 {
+            return;
+        }
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let line_len = line.len() as u64;
+        let current_len = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if current_len > 0 && current_len.saturating_add(line_len) > self.max_bytes {
+            let rotated = rotated_log_path(&self.path);
+            if std::fs::rename(&self.path, &rotated).is_err() {
+                let _ = std::fs::remove_file(&rotated);
+                let _ = std::fs::rename(&self.path, &rotated);
+            }
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            use std::io::Write;
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+
 pub struct LogBuffer {
     lines: Mutex<VecDeque<String>>,
+    file_sink: Option<Mutex<FileLogSink>>,
 }
 
 impl LogBuffer {
     pub fn new() -> Self {
         Self {
             lines: Mutex::new(VecDeque::with_capacity(400)),
+            file_sink: None,
+        }
+    }
+
+    pub fn new_with_file(path: PathBuf, max_bytes: u64) -> Self {
+        Self {
+            lines: Mutex::new(VecDeque::with_capacity(400)),
+            file_sink: Some(Mutex::new(FileLogSink { path, max_bytes })),
         }
     }
 
     pub fn push(&self, msg: impl AsRef<str>) {
-        let ts = chrono::Local::now().format("%H:%M:%S");
-        let entry = format!("[{ts}] {}", msg.as_ref());
+        let now = chrono::Local::now();
+        let msg_str = msg.as_ref();
+        let entry = format!("[{}] {}", now.format("%H:%M:%S"), msg_str);
         if let Ok(mut guard) = self.lines.lock() {
             if guard.len() >= 400 {
                 guard.pop_front();
             }
             guard.push_back(entry);
+        }
+        if let Some(sink) = &self.file_sink {
+            if let Ok(mut sink_guard) = sink.lock() {
+                let file_line = format!("[{}] {}\n", now.format("%Y-%m-%d %H:%M:%S"), msg_str);
+                sink_guard.append_line(&file_line);
+            }
         }
     }
 
@@ -958,5 +1026,59 @@ mod tests {
                 .proxy_mode,
             AppProxyMode::ExternalManaged
         );
+    }
+
+    #[test]
+    fn browser_fingerprint_config_defaults_ui_language_mode_to_follow_locale() {
+        let cfg: BrowserFingerprintConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.ui_language_mode, BrowserUiLanguageMode::FollowLocale);
+
+        let forced: BrowserFingerprintConfig =
+            serde_json::from_str(r#"{"uiLanguageMode":"force_zh_cn"}"#).unwrap();
+        assert_eq!(forced.ui_language_mode, BrowserUiLanguageMode::ForceZhCn);
+    }
+
+    #[test]
+    fn log_buffer_rotates_rolling_file_without_exceeding_cap() {
+        let uniq = format!(
+            "ai-netguard-log-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
+        );
+        let temp_dir = std::env::temp_dir().join(uniq);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let log_path = temp_dir.join("runtime.log");
+        let rotated_path = temp_dir.join("runtime.log.1");
+        let max_bytes = 256u64;
+
+        let buf = LogBuffer::new_with_file(log_path.clone(), max_bytes);
+        for i in 0..30 {
+            buf.push(format!("event-{i:02} payload-0123456789"));
+        }
+
+        let cur_meta = std::fs::metadata(&log_path).expect("runtime.log should exist");
+        let rot_meta = std::fs::metadata(&rotated_path).expect("runtime.log.1 should exist");
+        assert!(
+            cur_meta.len() <= max_bytes,
+            "active log {} exceeded cap {}",
+            cur_meta.len(),
+            max_bytes
+        );
+        assert!(
+            rot_meta.len() <= max_bytes,
+            "rotated log {} exceeded cap {}",
+            rot_meta.len(),
+            max_bytes
+        );
+
+        let cur_text = std::fs::read_to_string(&log_path).unwrap();
+        let rot_text = std::fs::read_to_string(&rotated_path).unwrap();
+        assert!(cur_text.contains("event-29 payload-0123456789"));
+        assert!(!rot_text.contains("event-00 payload-0123456789"));
+        assert!(buf.snapshot().len() == 30);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

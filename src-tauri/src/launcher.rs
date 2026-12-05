@@ -2,7 +2,8 @@ use crate::browser_cookies::{fetch_cdp_browser_ws_url, LoopbackWsClient};
 use crate::healthcheck::{encode_powershell_encoded_command, encode_utf8_b64};
 use crate::models::{
     app_data_dir, default_browser_profiles, AppConfig, BrowserFingerprintMode,
-    BrowserGeolocationMode, BrowserProfile, DownloadProgress, ExitIpInfo, LogBuffer,
+    BrowserGeolocationMode, BrowserProfile, BrowserUiLanguageMode, DownloadProgress, ExitIpInfo,
+    LogBuffer,
 };
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -298,11 +299,10 @@ pub fn write_profile_geo_guard_extension_to(
         "version": "1.0.0",
         "description": "Prevents host geolocation leaks by enforcing node coordinates at document_start.",
         "content_scripts": [{
-            "matches": ["<all_urls>"],
+            "matches": ["http://*/*", "https://*/*"],
             "js": ["geo_guard.js"],
             "run_at": "document_start",
             "all_frames": true,
-            "match_about_blank": true,
             "world": "MAIN"
         }]
     });
@@ -345,6 +345,24 @@ fn send_geo_override(
     )
 }
 
+pub fn is_geo_injectable_target_url(url: &str) -> bool {
+    let b = url.trim().as_bytes();
+    (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"))
+        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+}
+
+fn sleep_with_stop(stop_flag: &AtomicBool, total: Duration) -> bool {
+    let deadline = Instant::now() + total;
+    while Instant::now() < deadline {
+        if stop_flag.load(Ordering::Relaxed) {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(100)));
+    }
+    !stop_flag.load(Ordering::Relaxed)
+}
+
 fn spawn_cdp_geolocation_keeper(
     profile_id: String,
     cdp_port: u16,
@@ -352,16 +370,17 @@ fn spawn_cdp_geolocation_keeper(
     stop_flag: Arc<AtomicBool>,
     logs: Arc<LogBuffer>,
 ) {
+    const BACKOFF_MS: [u64; 4] = [500, 1_000, 2_000, 4_000];
     let thread_name = format!("cdp-geo-{profile_id}");
-    let geo_guard_script = build_geo_guard_script(geo);
     let _ = std::thread::Builder::new().name(thread_name).spawn(move || {
         let mut logged_once = false;
-        let mut reconnect_attempts = 0u8;
+        let mut consecutive_probe_failures: u32 = 0;
+        let mut backoff_idx: usize = 0;
 
         while !stop_flag.load(Ordering::Relaxed) {
             let mut ws_url = None;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while Instant::now() < deadline {
+            let probe_deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < probe_deadline {
                 if stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
@@ -373,15 +392,26 @@ fn spawn_cdp_geolocation_keeper(
             }
 
             let Some(ws_url) = ws_url else {
-                return;
-            };
-
-            let Ok(mut ws) = LoopbackWsClient::connect(&ws_url, cdp_port) else {
-                reconnect_attempts += 1;
-                if reconnect_attempts > 2 || stop_flag.load(Ordering::Relaxed) {
+                consecutive_probe_failures += 1;
+                if consecutive_probe_failures >= 3 || stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(500));
+                let delay = Duration::from_millis(BACKOFF_MS[backoff_idx.min(BACKOFF_MS.len() - 1)]);
+                backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+                if !sleep_with_stop(&stop_flag, delay) {
+                    return;
+                }
+                continue;
+            };
+
+            consecutive_probe_failures = 0;
+
+            let Ok(mut ws) = LoopbackWsClient::connect(&ws_url, cdp_port) else {
+                let delay = Duration::from_millis(BACKOFF_MS[backoff_idx.min(BACKOFF_MS.len() - 1)]);
+                backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+                if !sleep_with_stop(&stop_flag, delay) {
+                    return;
+                }
                 continue;
             };
 
@@ -391,55 +421,124 @@ fn spawn_cdp_geolocation_keeper(
                 .send_cdp_command(
                     next_id,
                     None,
-                    "Target.setAutoAttach",
+                    "Target.setDiscoverTargets",
                     json!({
-                        "autoAttach": true,
-                        "waitForDebuggerOnStart": false,
-                        "flatten": true
+                        "discover": true,
+                        "filter": [
+                            { "type": "page", "exclude": false },
+                            { "exclude": true }
+                        ]
                     }),
                 )
                 .is_err()
             {
-                reconnect_attempts += 1;
-                if reconnect_attempts > 2 || stop_flag.load(Ordering::Relaxed) {
+                let delay = Duration::from_millis(BACKOFF_MS[backoff_idx.min(BACKOFF_MS.len() - 1)]);
+                backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+                if !sleep_with_stop(&stop_flag, delay) {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
             next_id += 1;
 
-            let mut active_sessions: HashSet<String> = HashSet::new();
-            let mut last_reassert = Instant::now();
+            let connected_at = Instant::now();
+            let mut attached_targets: HashMap<String, String> = HashMap::new();
+            let mut pending_attach: HashMap<u64, String> = HashMap::new();
+            let mut in_flight_targets: HashSet<String> = HashSet::new();
             let mut disconnected = false;
+
             while !stop_flag.load(Ordering::Relaxed) {
                 match ws.read_text_message_timeout() {
-                    Ok(None) => {
-                        if !active_sessions.is_empty()
-                            && last_reassert.elapsed() >= Duration::from_millis(1500)
-                        {
-                            for sid in &active_sessions {
-                                if send_geo_override(&mut ws, &mut next_id, sid, geo).is_err() {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                            if disconnected {
-                                break;
-                            }
-                            last_reassert = Instant::now();
-                        }
-                    }
+                    Ok(None) => {}
                     Ok(Some(text)) => {
                         let Ok(msg) = serde_json::from_str::<Value>(&text) else {
                             continue;
                         };
+
+                        if let Some(cmd_id) = msg.get("id").and_then(Value::as_u64) {
+                            if let Some(target_id) = pending_attach.remove(&cmd_id) {
+                                in_flight_targets.remove(&target_id);
+                                if let Some(session_id) = msg
+                                    .get("result")
+                                    .and_then(|r| r.get("sessionId"))
+                                    .and_then(Value::as_str)
+                                {
+                                    if !attached_targets.contains_key(&target_id) {
+                                        attached_targets.insert(target_id, session_id.to_string());
+                                        let send_res = send_geo_override(
+                                            &mut ws,
+                                            &mut next_id,
+                                            session_id,
+                                            geo,
+                                        );
+                                        if send_res.is_ok() && !logged_once {
+                                            logged_once = true;
+                                            logs.push(format!(
+                                                "[位置跟随] 已通过本地 CDP + JS 防护为环境 [{profile_id}] 注入节点坐标 ({:.4}, {:.4}, ±{:.0}m)",
+                                                geo.latitude, geo.longitude, geo.accuracy
+                                            ));
+                                        }
+                                        if send_res.is_err() {
+                                            disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+
                         match msg.get("method").and_then(Value::as_str) {
+                            Some("Target.targetCreated") | Some("Target.targetInfoChanged") => {
+                                if let Some(target_info) =
+                                    msg.get("params").and_then(|p| p.get("targetInfo"))
+                                {
+                                    let target_id =
+                                        target_info.get("targetId").and_then(Value::as_str);
+                                    let target_type =
+                                        target_info.get("type").and_then(Value::as_str);
+                                    let target_url = target_info
+                                        .get("url")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("");
+                                    if let Some(tid) = target_id {
+                                        if target_type == Some("page")
+                                            && is_geo_injectable_target_url(target_url)
+                                            && !attached_targets.contains_key(tid)
+                                            && !in_flight_targets.contains(tid)
+                                        {
+                                            in_flight_targets.insert(tid.to_string());
+                                            let cmd_id = next_id;
+                                            next_id += 1;
+                                            if ws
+                                                .send_cdp_command(
+                                                    cmd_id,
+                                                    None,
+                                                    "Target.attachToTarget",
+                                                    json!({
+                                                        "targetId": tid,
+                                                        "flatten": true
+                                                    }),
+                                                )
+                                                .is_err()
+                                            {
+                                                in_flight_targets.remove(tid);
+                                                disconnected = true;
+                                                break;
+                                            }
+                                            pending_attach.insert(cmd_id, tid.to_string());
+                                        }
+                                    }
+                                }
+                            }
                             Some("Target.attachedToTarget") => {
                                 if let Some(params) = msg.get("params") {
                                     let session_id =
                                         params.get("sessionId").and_then(Value::as_str);
                                     let target_info = params.get("targetInfo");
+                                    let target_id = target_info
+                                        .and_then(|t| t.get("targetId"))
+                                        .and_then(Value::as_str);
                                     let target_type = target_info
                                         .and_then(|t| t.get("type"))
                                         .and_then(Value::as_str);
@@ -447,11 +546,14 @@ fn spawn_cdp_geolocation_keeper(
                                         .and_then(|t| t.get("url"))
                                         .and_then(Value::as_str)
                                         .unwrap_or("");
-                                    if let Some(sid) = session_id {
-                                        if matches!(target_type, Some("page") | Some("iframe"))
-                                            && !target_url.starts_with("devtools://")
+                                    if let (Some(sid), Some(tid)) = (session_id, target_id) {
+                                        if target_type == Some("page")
+                                            && is_geo_injectable_target_url(target_url)
+                                            && !attached_targets.contains_key(tid)
                                         {
-                                            active_sessions.insert(sid.to_string());
+                                            in_flight_targets.remove(tid);
+                                            attached_targets
+                                                .insert(tid.to_string(), sid.to_string());
                                             let send_res =
                                                 send_geo_override(&mut ws, &mut next_id, sid, geo);
                                             if send_res.is_ok() && !logged_once {
@@ -465,40 +567,19 @@ fn spawn_cdp_geolocation_keeper(
                                                 disconnected = true;
                                                 break;
                                             }
-                                            if target_type == Some("page") {
-                                                if ws
-                                                    .send_cdp_command(
-                                                        next_id,
-                                                        Some(sid),
-                                                        "Page.addScriptToEvaluateOnNewDocument",
-                                                        json!({ "source": geo_guard_script }),
-                                                    )
-                                                    .is_err()
-                                                {
-                                                    disconnected = true;
-                                                    break;
-                                                }
-                                                next_id += 1;
-                                                if ws
-                                                    .send_cdp_command(
-                                                        next_id,
-                                                        Some(sid),
-                                                        "Target.setAutoAttach",
-                                                        json!({
-                                                            "autoAttach": true,
-                                                            "waitForDebuggerOnStart": false,
-                                                            "flatten": true
-                                                        }),
-                                                    )
-                                                    .is_err()
-                                                {
-                                                    disconnected = true;
-                                                    break;
-                                                }
-                                                next_id += 1;
-                                            }
                                         }
                                     }
+                                }
+                            }
+                            Some("Target.targetDestroyed") => {
+                                if let Some(tid) = msg
+                                    .get("params")
+                                    .and_then(|p| p.get("targetId"))
+                                    .and_then(Value::as_str)
+                                {
+                                    attached_targets.remove(tid);
+                                    in_flight_targets.remove(tid);
+                                    pending_attach.retain(|_, v| v != tid);
                                 }
                             }
                             Some("Target.detachedFromTarget") => {
@@ -507,36 +588,10 @@ fn spawn_cdp_geolocation_keeper(
                                     .and_then(|p| p.get("sessionId"))
                                     .and_then(Value::as_str)
                                 {
-                                    active_sessions.remove(detached_sid);
-                                    for sid in &active_sessions {
-                                        if send_geo_override(&mut ws, &mut next_id, sid, geo)
-                                            .is_err()
-                                        {
-                                            disconnected = true;
-                                            break;
-                                        }
-                                    }
-                                    if disconnected {
-                                        break;
-                                    }
-                                    last_reassert = Instant::now();
+                                    attached_targets.retain(|_, sid| sid != detached_sid);
                                 }
                             }
                             _ => {}
-                        }
-                        if !active_sessions.is_empty()
-                            && last_reassert.elapsed() >= Duration::from_millis(1500)
-                        {
-                            for sid in &active_sessions {
-                                if send_geo_override(&mut ws, &mut next_id, sid, geo).is_err() {
-                                    disconnected = true;
-                                    break;
-                                }
-                            }
-                            if disconnected {
-                                break;
-                            }
-                            last_reassert = Instant::now();
                         }
                     }
                     Err(_) => {
@@ -549,11 +604,15 @@ fn spawn_cdp_geolocation_keeper(
             if !disconnected || stop_flag.load(Ordering::Relaxed) {
                 return;
             }
-            reconnect_attempts += 1;
-            if reconnect_attempts > 2 {
+            if connected_at.elapsed() >= Duration::from_secs(5) {
+                backoff_idx = 0;
+                consecutive_probe_failures = 0;
+            }
+            let delay = Duration::from_millis(BACKOFF_MS[backoff_idx.min(BACKOFF_MS.len() - 1)]);
+            backoff_idx = (backoff_idx + 1).min(BACKOFF_MS.len() - 1);
+            if !sleep_with_stop(&stop_flag, delay) {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(500));
         }
     });
 }
@@ -914,21 +973,18 @@ impl ProcessLauncher {
         }
 
         let (profile_dir, _) = profile_storage_dirs_for_engine(&profile.id, is_fp)?;
-        let should_align = matches!(
-            profile.fingerprint_mode,
-            BrowserFingerprintMode::IsolatedFingerprint
-        ) || cfg.align_fingerprint;
-        let locale_for_prefs = should_align.then_some(effective_locale);
-        let geolocation_block = resolved_geo.is_none();
-        harden_browser_preferences(&profile_dir, locale_for_prefs, geolocation_block)?;
 
         // If this exact profile window is already running, opening the URL passes a new tab
-        // into that profile's isolated process without affecting any other profile.
+        // into that profile's isolated process without affecting any other profile or racing
+        // with Chrome's live Default/Preferences writes.
         if self.is_profile_running(&profile.id) {
-            Command::new(&exe)
+            let clean_env = crate::app_env::build_clean_base_env();
+            let mut cmd = Command::new(&exe);
+            cmd.env_clear()
+                .envs(&clean_env)
                 .arg(format!("--user-data-dir={}", profile_dir.display()))
-                .arg(target_url)
-                .spawn()
+                .arg(target_url);
+            cmd.spawn()
                 .map_err(|e| format!("在浏览器环境 [{}] 打开页面失败: {e}", profile.name))?;
             logs.push(format!(
                 "已在浏览器环境 [{}] ({node_label}) 打开: {target_url}",
@@ -936,6 +992,14 @@ impl ProcessLauncher {
             ));
             return Ok(format!("已在 [{}] 打开 {target_url}", profile.name));
         }
+
+        let should_align = matches!(
+            profile.fingerprint_mode,
+            BrowserFingerprintMode::IsolatedFingerprint
+        ) || cfg.align_fingerprint;
+        let locale_for_prefs = should_align.then_some(effective_locale);
+        let geolocation_block = resolved_geo.is_none();
+        harden_browser_preferences(&profile_dir, locale_for_prefs, geolocation_block)?;
 
         let legacy_ext_dir = if !is_fp && should_align {
             Some(ensure_profile_fingerprint_extension(
@@ -983,8 +1047,9 @@ impl ProcessLauncher {
             target_url,
         );
 
+        let clean_env = crate::app_env::build_clean_base_env();
         let mut cmd = Command::new(&exe);
-        cmd.args(&args);
+        cmd.env_clear().envs(&clean_env).args(&args);
 
         let child = cmd
             .spawn()
@@ -1926,7 +1991,7 @@ fn ensure_object_entry<'a>(
         .expect("object inserted")
 }
 
-fn harden_browser_preferences(
+pub(crate) fn harden_browser_preferences(
     profile_dir: &Path,
     locale: Option<&str>,
     geolocation_block: bool,
@@ -1957,15 +2022,18 @@ fn harden_preferences_file(
         root = json!({});
     }
 
-    root["dns_over_https"] = json!({ "mode": "off" });
-    root["webrtc"] = json!({ "ip_handling_policy": "disable_non_proxied_udp" });
-    root["net"] = json!({ "network_prediction_options": 2 });
-    root["safebrowsing"] = json!({ "enabled": false });
-    if let Some(loc) = locale {
-        root["intl"] = json!({ "accept_languages": build_accept_languages(loc) });
-    }
-
     if let Some(root_obj) = root.as_object_mut() {
+        ensure_object_entry(root_obj, "dns_over_https").insert("mode".into(), json!("off"));
+        ensure_object_entry(root_obj, "webrtc")
+            .insert("ip_handling_policy".into(), json!("disable_non_proxied_udp"));
+        ensure_object_entry(root_obj, "net")
+            .insert("network_prediction_options".into(), json!(2));
+        ensure_object_entry(root_obj, "safebrowsing").insert("enabled".into(), json!(false));
+        if let Some(loc) = locale {
+            ensure_object_entry(root_obj, "intl")
+                .insert("accept_languages".into(), json!(build_accept_languages(loc)));
+        }
+
         let profile_obj = ensure_object_entry(root_obj, "profile");
         let default_vals = ensure_object_entry(profile_obj, "default_content_setting_values");
         default_vals.insert(
@@ -2093,7 +2161,7 @@ pub fn build_accept_languages(locale: &str) -> String {
 const NTP_MANIFEST_JSON: &str = r#"{
   "manifest_version": 3,
   "name": "AI NetGuard New Tab & Search",
-  "version": "1.1.0",
+  "version": "1.2.1",
   "description": "Clean offline Google Chrome-style New Tab page and Google omnibox search for AI NetGuard browser profiles.",
   "chrome_url_overrides": {
     "newtab": "newtab.html"
@@ -2788,6 +2856,44 @@ pub fn ensure_chrome_newtab_extension() -> Result<PathBuf, String> {
     write_chrome_newtab_extension_to(&chrome_newtab_extension_dir())
 }
 
+pub fn resolve_chromium_ui_lang(effective_locale: &str, mode: BrowserUiLanguageMode) -> String {
+    if matches!(mode, BrowserUiLanguageMode::ForceZhCn) {
+        return "zh-CN".to_string();
+    }
+    let normalized = effective_locale.trim().replace('_', "-").to_ascii_lowercase();
+    if normalized.is_empty() {
+        return "en-US".to_string();
+    }
+    match normalized.as_str() {
+        "zh" | "zh-cn" | "zh-sg" | "zh-hans" | "zh-hans-cn" => "zh-CN".to_string(),
+        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" | "zh-hant-tw" => "zh-TW".to_string(),
+        "en-gb" => "en-GB".to_string(),
+        s if s == "en" || s.starts_with("en-") => "en-US".to_string(),
+        "pt-br" => "pt-BR".to_string(),
+        "pt-pt" => "pt-PT".to_string(),
+        "es-419" => "es-419".to_string(),
+        s => {
+            let primary = s.split('-').next().unwrap_or("").trim();
+            if primary.is_empty() {
+                "en-US".to_string()
+            } else {
+                primary.to_string()
+            }
+        }
+    }
+}
+
+fn format_dpr(dpr: f64) -> String {
+    let clamped = if dpr.is_finite() {
+        dpr.clamp(1.0, 3.0)
+    } else {
+        1.0
+    };
+    let rounded = (clamped * 100.0).round() / 100.0;
+    let s = format!("{rounded:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_browser_launch_args(
     is_fp: bool,
@@ -2804,6 +2910,7 @@ pub fn build_browser_launch_args(
     cdp_port: Option<u16>,
     target_url: &str,
 ) -> Vec<String> {
+    let ui_lang = resolve_chromium_ui_lang(effective_locale, profile.fingerprint.ui_language_mode);
     let mut args = vec![
         format!("--user-data-dir={}", profile_dir.display()),
         format!("--proxy-server={proxy_server_url}"),
@@ -2815,7 +2922,7 @@ pub fn build_browser_launch_args(
         "--no-default-browser-check".to_string(),
         "--disable-sync".to_string(),
         "--disable-background-networking".to_string(),
-        "--lang=zh-CN".to_string(),
+        format!("--lang={ui_lang}"),
     ];
 
     let should_align = matches!(
@@ -2856,9 +2963,16 @@ pub fn build_browser_launch_args(
                 args.push("--disable-spoofing=font,audio,canvas,clientrects,gpu".to_string());
             } else {
                 let hw = profile.fingerprint.hardware_concurrency.clamp(2, 64);
+                let mem = profile.fingerprint.device_memory.clamp(2, 64);
                 let sw = profile.fingerprint.screen_width.clamp(800, 3840);
                 let sh = profile.fingerprint.screen_height.clamp(600, 2160);
+                let dpr_str = format_dpr(profile.fingerprint.device_pixel_ratio);
+                args.push("--disable-spoofing=font,canvas".to_string());
                 args.push(format!("--fingerprint-hardware-concurrency={hw}"));
+                args.push(format!("--fingerprint-memory={mem}"));
+                args.push(format!("--fingerprint-screen-width={sw}"));
+                args.push(format!("--fingerprint-screen-height={sh}"));
+                args.push(format!("--fingerprint-device-scale-factor={dpr_str}"));
                 args.push(format!("--window-size={sw},{sh}"));
                 if let Some(ua) = clean_ua {
                     args.push(format!("--user-agent={ua}"));
@@ -2945,11 +3059,10 @@ pub fn ensure_profile_fingerprint_extension(
         "version": "1.1.0",
         "description": "Aligns Intl timezone, navigator languages, and optional isolated browser fingerprint",
         "content_scripts": [{
-            "matches": ["<all_urls>"],
+            "matches": ["http://*/*", "https://*/*"],
             "js": ["align.js"],
             "run_at": "document_start",
             "all_frames": true,
-            "match_about_blank": true,
             "world": "MAIN"
         }]
     });
@@ -3260,9 +3373,18 @@ mod tests {
     #[test]
     fn fingerprint_extension_builds_valid_mv3() {
         let dir = ensure_fingerprint_extension("Asia/Seoul", "ko-KR").unwrap();
-        let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        let manifest_raw = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
         let js = fs::read_to_string(dir.join("align.js")).unwrap();
-        assert!(manifest.contains("\"manifest_version\": 3"));
+        assert_eq!(manifest["manifest_version"], json!(3));
+        assert_eq!(
+            manifest["content_scripts"][0]["matches"],
+            json!(["http://*/*", "https://*/*"])
+        );
+        assert!(manifest["content_scripts"][0].get("match_about_blank").is_none());
+        assert_eq!(manifest["content_scripts"][0]["run_at"], json!("document_start"));
+        assert_eq!(manifest["content_scripts"][0]["all_frames"], json!(true));
+        assert_eq!(manifest["content_scripts"][0]["world"], json!("MAIN"));
         assert!(js.contains("Asia/Seoul"));
         assert!(js.contains("ko-KR"));
         assert!(!js.contains("__aiNetguardIsolatedFp"));
@@ -3501,6 +3623,7 @@ mod tests {
         let mut clean_profile = default_browser_profiles().into_iter().next().unwrap();
         clean_profile.fingerprint_mode = BrowserFingerprintMode::CleanAlign;
         clean_profile.fingerprint.noise_seed = "seed-claude-main".into();
+        clean_profile.fingerprint.ui_language_mode = BrowserUiLanguageMode::FollowLocale;
 
         let clean_args = build_browser_launch_args(
             true,
@@ -3517,7 +3640,7 @@ mod tests {
             Some(19555),
             "https://claude.ai",
         );
-        assert!(clean_args.contains(&"--lang=zh-CN".to_string()));
+        assert!(clean_args.contains(&"--lang=ko".to_string()));
         assert!(clean_args.contains(
             &"--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1".to_string()
         ));
@@ -3542,8 +3665,11 @@ mod tests {
         iso_profile.id = "bp-jp-01".into();
         iso_profile.fingerprint_mode = BrowserFingerprintMode::IsolatedFingerprint;
         iso_profile.fingerprint.hardware_concurrency = 12;
+        iso_profile.fingerprint.device_memory = 16;
         iso_profile.fingerprint.screen_width = 1680;
         iso_profile.fingerprint.screen_height = 1050;
+        iso_profile.fingerprint.device_pixel_ratio = 1.25;
+        iso_profile.fingerprint.ui_language_mode = BrowserUiLanguageMode::FollowLocale;
 
         let iso_args = build_browser_launch_args(
             true,
@@ -3560,15 +3686,42 @@ mod tests {
             None,
             "https://accounts.google.com/",
         );
-        assert!(!iso_args.iter().any(|a| a.starts_with("--disable-spoofing=")));
+        assert!(iso_args.contains(&"--disable-spoofing=font,canvas".to_string()));
         assert!(iso_args.contains(&"--fingerprint-hardware-concurrency=12".to_string()));
+        assert!(iso_args.contains(&"--fingerprint-memory=16".to_string()));
+        assert!(iso_args.contains(&"--fingerprint-screen-width=1680".to_string()));
+        assert!(iso_args.contains(&"--fingerprint-screen-height=1050".to_string()));
+        assert!(iso_args.contains(&"--fingerprint-device-scale-factor=1.25".to_string()));
         assert!(iso_args.contains(&"--window-size=1680,1050".to_string()));
-        assert!(iso_args.contains(&"--lang=zh-CN".to_string()));
+        assert!(iso_args.contains(&"--lang=ja".to_string()));
 
-        // Legacy Chromium still uses Simplified Chinese UI + legacy align ext + CWS + NTP
+        // ForceZhCn explicitly overrides --lang to zh-CN while keeping --accept-lang aligned
+        let mut zh_profile = iso_profile.clone();
+        zh_profile.fingerprint.ui_language_mode = BrowserUiLanguageMode::ForceZhCn;
+        zh_profile.fingerprint.device_pixel_ratio = 1.0;
+        let zh_args = build_browser_launch_args(
+            true,
+            &zh_profile,
+            &prof_dir,
+            "socks5://127.0.0.1:10808",
+            "Asia/Tokyo",
+            "ja-JP",
+            true,
+            Some(&cws_dir),
+            Some(&ntp_dir),
+            None,
+            None,
+            None,
+            "https://accounts.google.com/",
+        );
+        assert!(zh_args.contains(&"--lang=zh-CN".to_string()));
+        assert!(zh_args.contains(&"--accept-lang=ja-JP,ja,en-US,en".to_string()));
+        assert!(zh_args.contains(&"--fingerprint-device-scale-factor=1".to_string()));
+
+        // Legacy Chromium respects ui_language_mode and loads legacy align ext + CWS + NTP
         let leg_args = build_browser_launch_args(
             false,
-            &iso_profile,
+            &zh_profile,
             &prof_dir,
             "socks5://127.0.0.1:17891",
             "Asia/Tokyo",
@@ -3606,6 +3759,7 @@ mod tests {
         let manifest_raw = fs::read_to_string(base.join("manifest.json")).unwrap();
         let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
+        assert_eq!(manifest["version"], json!("1.2.1"));
         assert_eq!(
             manifest["chrome_url_overrides"]["newtab"],
             json!("newtab.html")
@@ -3613,6 +3767,18 @@ mod tests {
         assert_eq!(
             manifest["chrome_settings_overrides"]["search_provider"]["search_url"],
             json!("https://www.google.com/search?q={searchTerms}")
+        );
+        assert_eq!(
+            manifest["chrome_settings_overrides"]["search_provider"]["favicon_url"],
+            json!("https://www.google.com/favicon.ico")
+        );
+        assert_eq!(
+            manifest["chrome_settings_overrides"]["search_provider"]["suggest_url"],
+            json!("https://www.google.com/complete/search?client=chrome&q={searchTerms}")
+        );
+        assert_eq!(
+            manifest["chrome_settings_overrides"]["search_provider"]["encoding"],
+            json!("UTF-8")
         );
         assert_eq!(
             manifest["chrome_settings_overrides"]["search_provider"]["is_default"],
@@ -3765,6 +3931,11 @@ mod tests {
         let manifest_raw = fs::read_to_string(base.join("manifest.json")).unwrap();
         let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
         assert_eq!(manifest["manifest_version"], json!(3));
+        assert_eq!(
+            manifest["content_scripts"][0]["matches"],
+            json!(["http://*/*", "https://*/*"])
+        );
+        assert!(manifest["content_scripts"][0].get("match_about_blank").is_none());
         assert_eq!(manifest["content_scripts"][0]["run_at"], json!("document_start"));
         assert_eq!(manifest["content_scripts"][0]["world"], json!("MAIN"));
         assert_eq!(manifest["content_scripts"][0]["all_frames"], json!(true));
@@ -3778,5 +3949,145 @@ mod tests {
         assert!(js.contains("__aiNetguardGeoGuard"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn geo_injectable_target_url_only_accepts_http_and_https() {
+        assert!(is_geo_injectable_target_url("https://claude.ai/"));
+        assert!(is_geo_injectable_target_url("http://127.0.0.1:8080/test"));
+        assert!(is_geo_injectable_target_url("  HTTPS://Accounts.Google.com/  "));
+        assert!(is_geo_injectable_target_url("HTTP://example.com"));
+
+        assert!(!is_geo_injectable_target_url(""));
+        assert!(!is_geo_injectable_target_url("   "));
+        assert!(!is_geo_injectable_target_url("about:blank"));
+        assert!(!is_geo_injectable_target_url("chrome://newtab/"));
+        assert!(!is_geo_injectable_target_url("chrome-extension://abcdef/newtab.html"));
+        assert!(!is_geo_injectable_target_url("devtools://devtools/bundled/inspector.html"));
+        assert!(!is_geo_injectable_target_url("chrome-untrusted://new-tab-page/"));
+        assert!(!is_geo_injectable_target_url("data:text/html,<h1>hi</h1>"));
+        assert!(!is_geo_injectable_target_url("blob:https://example.com/1234"));
+        assert!(!is_geo_injectable_target_url("https:example.com"));
+        assert!(!is_geo_injectable_target_url("http:example.com"));
+    }
+
+    #[test]
+    fn resolve_chromium_ui_lang_maps_locales_and_force_zh_cn() {
+        assert_eq!(
+            resolve_chromium_ui_lang("en-US", BrowserUiLanguageMode::ForceZhCn),
+            "zh-CN"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("ja-JP", BrowserUiLanguageMode::ForceZhCn),
+            "zh-CN"
+        );
+
+        assert_eq!(
+            resolve_chromium_ui_lang("zh-CN", BrowserUiLanguageMode::FollowLocale),
+            "zh-CN"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("zh_TW", BrowserUiLanguageMode::FollowLocale),
+            "zh-TW"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("zh-HK", BrowserUiLanguageMode::FollowLocale),
+            "zh-TW"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("zh-MO", BrowserUiLanguageMode::FollowLocale),
+            "zh-TW"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("en-GB", BrowserUiLanguageMode::FollowLocale),
+            "en-GB"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("en-US", BrowserUiLanguageMode::FollowLocale),
+            "en-US"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("en-SG", BrowserUiLanguageMode::FollowLocale),
+            "en-US"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("en", BrowserUiLanguageMode::FollowLocale),
+            "en-US"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("pt-BR", BrowserUiLanguageMode::FollowLocale),
+            "pt-BR"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("pt-PT", BrowserUiLanguageMode::FollowLocale),
+            "pt-PT"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("es-419", BrowserUiLanguageMode::FollowLocale),
+            "es-419"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("ja-JP", BrowserUiLanguageMode::FollowLocale),
+            "ja"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("ko-KR", BrowserUiLanguageMode::FollowLocale),
+            "ko"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("de-DE", BrowserUiLanguageMode::FollowLocale),
+            "de"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("fr_FR", BrowserUiLanguageMode::FollowLocale),
+            "fr"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("nl-NL", BrowserUiLanguageMode::FollowLocale),
+            "nl"
+        );
+        assert_eq!(
+            resolve_chromium_ui_lang("   ", BrowserUiLanguageMode::FollowLocale),
+            "en-US"
+        );
+    }
+
+    #[test]
+    fn harden_preferences_file_preserves_sibling_keys_across_sections() {
+        let p = std::env::temp_dir().join(format!(
+            "ng-test-sibling-prefs-{}.json",
+            std::process::id()
+        ));
+        fs::write(
+            &p,
+            r#"{
+              "dns_over_https": { "mode": "automatic", "templates": "https://dns.example/dns-query" },
+              "webrtc": { "ip_handling_policy": "default", "multiple_routes_enabled": true },
+              "net": { "network_prediction_options": 0, "other_key": "keep-me" },
+              "safebrowsing": { "enabled": true, "enhanced": false },
+              "intl": { "selected_languages": "en-US,en", "accept_languages": "zh-CN" },
+              "bookmarks": { "bar": true }
+            }"#,
+        )
+        .unwrap();
+
+        harden_preferences_file(&p, Some("ja-JP"), true).unwrap();
+        let out: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        let _ = fs::remove_file(&p);
+
+        assert_eq!(out["dns_over_https"]["mode"], "off");
+        assert_eq!(
+            out["dns_over_https"]["templates"],
+            "https://dns.example/dns-query"
+        );
+        assert_eq!(out["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp");
+        assert_eq!(out["webrtc"]["multiple_routes_enabled"], true);
+        assert_eq!(out["net"]["network_prediction_options"], 2);
+        assert_eq!(out["net"]["other_key"], "keep-me");
+        assert_eq!(out["safebrowsing"]["enabled"], false);
+        assert_eq!(out["safebrowsing"]["enhanced"], false);
+        assert_eq!(out["intl"]["accept_languages"], "ja-JP,ja,en-US,en");
+        assert_eq!(out["intl"]["selected_languages"], "en-US,en");
+        assert_eq!(out["bookmarks"]["bar"], true);
     }
 }

@@ -384,17 +384,12 @@ pub fn apply_fix_action(action: &str, _cfg: &AppConfig) -> Result<String, String
             Ok("已清空用户级全局代理环境变量，后续仅由安全终端局部注入".into())
         }
         "harden_browser_prefs" => {
-            let val = serde_json::json!({
-                "dns_over_https": { "mode": "off" },
-                "webrtc": { "ip_handling_policy": "disable_non_proxied_udp" },
-                "net": { "network_prediction_options": 2 }
-            });
-            let pretty = serde_json::to_string_pretty(&val).unwrap();
             for dir_name in ["browser-profile-fp", "browser-profile"] {
-                let default_dir = app_data_dir().join(dir_name).join("Default");
-                std::fs::create_dir_all(&default_dir).map_err(|e| e.to_string())?;
-                std::fs::write(default_dir.join("Preferences"), &pretty)
-                    .map_err(|e| e.to_string())?;
+                crate::launcher::harden_browser_preferences(
+                    &app_data_dir().join(dir_name),
+                    None,
+                    true,
+                )?;
             }
             Ok("已初始化防泄漏浏览器 Preferences".into())
         }

@@ -521,6 +521,8 @@ pub(crate) fn fetch_cdp_browser_ws_url(port: u16) -> Result<String, String> {
 pub(crate) struct LoopbackWsClient {
     stream: TcpStream,
     buf: Vec<u8>,
+    fragment_buf: Vec<u8>,
+    in_fragment: bool,
 }
 
 impl LoopbackWsClient {
@@ -590,23 +592,9 @@ impl LoopbackWsClient {
         Ok(Self {
             stream,
             buf: remainder,
+            fragment_buf: Vec::new(),
+            in_fragment: false,
         })
-    }
-
-    fn read_exact_buffered(&mut self, len: usize) -> Result<Vec<u8>, String> {
-        let mut tmp = [0u8; 4096];
-        while self.buf.len() < len {
-            let n = self
-                .stream
-                .read(&mut tmp)
-                .map_err(|e| format!("读取 WebSocket 数据失败: {e}"))?;
-            if n == 0 {
-                return Err("CDP WebSocket 连接意外断开".into());
-            }
-            self.buf.extend_from_slice(&tmp[..n]);
-        }
-        let out: Vec<u8> = self.buf.drain(..len).collect();
-        Ok(out)
     }
 
     pub(crate) fn set_read_timeout(&self, timeout: Option<Duration>) {
@@ -660,93 +648,169 @@ impl LoopbackWsClient {
         self.send_text(&Value::Object(req).to_string())
     }
 
-    pub(crate) fn read_text_message_timeout(&mut self) -> Result<Option<String>, String> {
+    fn try_decode_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
         if self.buf.len() < 2 {
-            let mut tmp = [0u8; 4096];
+            return Ok(None);
+        }
+        let fin = (self.buf[0] & 0x80) != 0;
+        let opcode = self.buf[0] & 0x0F;
+        let masked = (self.buf[1] & 0x80) != 0;
+        let len_code = self.buf[1] & 0x7F;
+
+        let mut offset = 2usize;
+        let payload_len = if len_code <= 125 {
+            len_code as usize
+        } else if len_code == 126 {
+            if self.buf.len() < offset + 2 {
+                return Ok(None);
+            }
+            let len = u16::from_be_bytes([self.buf[offset], self.buf[offset + 1]]) as usize;
+            offset += 2;
+            len
+        } else {
+            if self.buf.len() < offset + 8 {
+                return Ok(None);
+            }
+            let len64 = u64::from_be_bytes([
+                self.buf[offset],
+                self.buf[offset + 1],
+                self.buf[offset + 2],
+                self.buf[offset + 3],
+                self.buf[offset + 4],
+                self.buf[offset + 5],
+                self.buf[offset + 6],
+                self.buf[offset + 7],
+            ]);
+            if len64 > MAX_WS_MESSAGE_BYTES as u64 {
+                return Err("CDP 消息体超出 16MB 安全上限".into());
+            }
+            offset += 8;
+            len64 as usize
+        };
+
+        if payload_len > MAX_WS_MESSAGE_BYTES {
+            return Err("CDP 消息体超出 16MB 安全上限".into());
+        }
+        if opcode == 0x0 && self.fragment_buf.len().saturating_add(payload_len) > MAX_WS_MESSAGE_BYTES
+        {
+            return Err("CDP 分片消息累计超出 16MB 安全上限".into());
+        }
+
+        let mask_key = if masked {
+            if self.buf.len() < offset + 4 {
+                return Ok(None);
+            }
+            let key = [
+                self.buf[offset],
+                self.buf[offset + 1],
+                self.buf[offset + 2],
+                self.buf[offset + 3],
+            ];
+            offset += 4;
+            Some(key)
+        } else {
+            None
+        };
+
+        let total_len = offset
+            .checked_add(payload_len)
+            .ok_or_else(|| "CDP 消息体长度溢出".to_string())?;
+        if self.buf.len() < total_len {
+            return Ok(None);
+        }
+
+        let mut payload = self.buf[offset..total_len].to_vec();
+        self.buf.drain(..total_len);
+        if let Some(m) = mask_key {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= m[i % 4];
+            }
+        }
+        Ok(Some((fin, opcode, payload)))
+    }
+
+    fn read_text_message_inner(&mut self, allow_timeout: bool) -> Result<Option<String>, String> {
+        let mut tmp = [0u8; 4096];
+        loop {
+            while let Some((fin, opcode, payload)) = self.try_decode_frame()? {
+                match opcode {
+                    0x8 => {
+                        let _ = self.send_frame(0x8, &[]);
+                        return Err("CDP WebSocket 会话已关闭".into());
+                    }
+                    0x9 => {
+                        let _ = self.send_frame(0xA, &payload);
+                    }
+                    0xA => {}
+                    0x1 | 0x2 => {
+                        if payload.len() > MAX_WS_MESSAGE_BYTES {
+                            return Err("CDP 消息体超出 16MB 安全上限".into());
+                        }
+                        if fin {
+                            self.fragment_buf.clear();
+                            self.in_fragment = false;
+                            return String::from_utf8(payload)
+                                .map(Some)
+                                .map_err(|e| format!("CDP 响应非 UTF-8 文本: {e}"));
+                        } else {
+                            self.fragment_buf = payload;
+                            self.in_fragment = true;
+                        }
+                    }
+                    0x0 => {
+                        if !self.in_fragment {
+                            return Err("收到未开始的 WebSocket 连续帧".into());
+                        }
+                        if self.fragment_buf.len().saturating_add(payload.len())
+                            > MAX_WS_MESSAGE_BYTES
+                        {
+                            self.fragment_buf.clear();
+                            self.in_fragment = false;
+                            return Err("CDP 分片消息累计超出 16MB 安全上限".into());
+                        }
+                        self.fragment_buf.extend_from_slice(&payload);
+                        if fin {
+                            let assembled = std::mem::take(&mut self.fragment_buf);
+                            self.in_fragment = false;
+                            return String::from_utf8(assembled)
+                                .map(Some)
+                                .map_err(|e| format!("CDP 响应非 UTF-8 文本: {e}"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             match self.stream.read(&mut tmp) {
                 Ok(0) => return Err("CDP WebSocket 连接意外断开".into()),
-                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    if self.buf.is_empty() {
-                        return Ok(None);
+                Ok(n) => {
+                    if self.buf.len().saturating_add(n) > MAX_WS_MESSAGE_BYTES + 8192 {
+                        return Err("CDP 接收缓冲区超出 16MB 安全上限".into());
                     }
+                    self.buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(e)
+                    if allow_timeout
+                        && matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                {
+                    return Ok(None);
                 }
                 Err(e) => return Err(format!("读取 WebSocket 数据失败: {e}")),
             }
         }
-        self.read_text_message().map(Some)
+    }
+
+    pub(crate) fn read_text_message_timeout(&mut self) -> Result<Option<String>, String> {
+        self.read_text_message_inner(true)
     }
 
     pub(crate) fn read_text_message(&mut self) -> Result<String, String> {
-        let mut assembled: Vec<u8> = Vec::new();
-        let mut in_text_fragments = false;
-
-        loop {
-            let hdr = self.read_exact_buffered(2)?;
-            let fin = (hdr[0] & 0x80) != 0;
-            let opcode = hdr[0] & 0x0F;
-            let masked = (hdr[1] & 0x80) != 0;
-            let mut len = (hdr[1] & 0x7F) as usize;
-            if len == 126 {
-                let b = self.read_exact_buffered(2)?;
-                len = u16::from_be_bytes([b[0], b[1]]) as usize;
-            } else if len == 127 {
-                let b = self.read_exact_buffered(8)?;
-                let len64 = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                if len64 > MAX_WS_MESSAGE_BYTES as u64 {
-                    return Err("CDP 消息体超出 16MB 安全上限".into());
-                }
-                len = len64 as usize;
-            }
-            if assembled.len().saturating_add(len) > MAX_WS_MESSAGE_BYTES {
-                return Err("CDP 分片消息累计超出 16MB 安全上限".into());
-            }
-            let mask_key = if masked {
-                Some(self.read_exact_buffered(4)?)
-            } else {
-                None
-            };
-            let mut payload = self.read_exact_buffered(len)?;
-            if let Some(m) = mask_key {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= m[i % 4];
-                }
-            }
-
-            match opcode {
-                0x8 => {
-                    let _ = self.send_frame(0x8, &[]);
-                    return Err("CDP WebSocket 会话已关闭".into());
-                }
-                0x9 => {
-                    let _ = self.send_frame(0xA, &payload);
-                }
-                0xA => {}
-                0x1 | 0x2 => {
-                    assembled = payload;
-                    in_text_fragments = true;
-                    if fin {
-                        return String::from_utf8(assembled)
-                            .map_err(|e| format!("CDP 响应非 UTF-8 文本: {e}"));
-                    }
-                }
-                0x0 => {
-                    if !in_text_fragments {
-                        return Err("收到未开始的 WebSocket 连续帧".into());
-                    }
-                    assembled.extend_from_slice(&payload);
-                    if fin {
-                        return String::from_utf8(assembled)
-                            .map_err(|e| format!("CDP 响应非 UTF-8 文本: {e}"));
-                    }
-                }
-                _ => {}
-            }
+        match self.read_text_message_inner(false)? {
+            Some(msg) => Ok(msg),
+            None => Err("读取 WebSocket 数据超时".into()),
         }
     }
 
@@ -1156,5 +1220,118 @@ mod tests {
         assert_eq!(reparsed[0].domain, ".claude.ai");
         assert_eq!(reparsed[0].same_site.as_deref(), Some("Lax"));
         assert_eq!(reparsed[0].http_only, Some(true));
+    }
+
+    fn build_server_ws_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(payload.len() + 10);
+        frame.push((if fin { 0x80 } else { 0x00 }) | (opcode & 0x0F));
+        let len = payload.len();
+        if len <= 125 {
+            frame.push(len as u8);
+        } else if len <= u16::MAX as usize {
+            frame.push(126);
+            frame.extend_from_slice(&(len as u16).to_be_bytes());
+        } else {
+            frame.push(127);
+            frame.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    #[test]
+    fn loopback_ws_handles_split_tcp_frames_across_timeouts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx_continue_1, rx_continue_1) = std::sync::mpsc::channel::<()>();
+        let (tx_continue_2, rx_continue_2) = std::sync::mpsc::channel::<()>();
+
+        let long_msg = format!(
+            r#"{{"id":1,"method":"Target.attachedToTarget","payload":"{}"}}"#,
+            "abcdefghij".repeat(20)
+        );
+        let frag_part_a = r#"{"id":2,"part":"#;
+        let frag_part_b = r#""continuation-ok"}"#;
+        let expected_frag = format!("{frag_part_a}{frag_part_b}");
+
+        let server_long = long_msg.clone();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut tmp).unwrap();
+                assert!(n > 0);
+                req_buf.extend_from_slice(&tmp[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_str = String::from_utf8_lossy(&req_buf);
+            let key = req_str
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_string())
+                })
+                .expect("client must send Sec-WebSocket-Key");
+            let accept = STANDARD.encode(sha1_digest(format!("{key}{WS_GUID}").as_bytes()));
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.flush().unwrap();
+
+            // 1. Send half of a single extended-length text frame, wait for client timeout, then send remainder
+            let full_frame = build_server_ws_frame(true, 0x1, server_long.as_bytes());
+            let split_at = full_frame.len() / 2;
+            sock.write_all(&full_frame[..split_at]).unwrap();
+            sock.flush().unwrap();
+            rx_continue_1.recv().unwrap();
+            sock.write_all(&full_frame[split_at..]).unwrap();
+            sock.flush().unwrap();
+
+            // 2. Send a fragmented text message split across a timeout
+            let f1 = build_server_ws_frame(false, 0x1, frag_part_a.as_bytes());
+            let f2 = build_server_ws_frame(true, 0x0, frag_part_b.as_bytes());
+            sock.write_all(&f1).unwrap();
+            sock.flush().unwrap();
+            rx_continue_2.recv().unwrap();
+            sock.write_all(&f2).unwrap();
+            sock.flush().unwrap();
+        });
+
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/test");
+        let mut client = LoopbackWsClient::connect(&ws_url, port).unwrap();
+        client.set_read_timeout(Some(Duration::from_millis(50)));
+
+        // First read sees only half a frame and times out -> must return Ok(None) without corrupting buf
+        assert_eq!(client.read_text_message_timeout().unwrap(), None);
+
+        // Release second half of frame and verify full message arrives intact
+        tx_continue_1.send(()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2)));
+        assert_eq!(
+            client.read_text_message_timeout().unwrap().as_deref(),
+            Some(long_msg.as_str())
+        );
+
+        // First fragment arrives, second fragment hasn't been sent yet -> timeout must preserve fragment_buf
+        client.set_read_timeout(Some(Duration::from_millis(50)));
+        assert_eq!(client.read_text_message_timeout().unwrap(), None);
+
+        tx_continue_2.send(()).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(2)));
+        assert_eq!(
+            client.read_text_message_timeout().unwrap().as_deref(),
+            Some(expected_frag.as_str())
+        );
+
+        server.join().unwrap();
     }
 }
